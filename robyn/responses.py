@@ -130,10 +130,10 @@ class AsyncGeneratorWrapper:
         if not loop.is_closed():
             loop.call_soon_threadsafe(loop.stop)
 
-    def __iter__(self):
+    def __iter__(self) -> "AsyncGeneratorWrapper":
         return self
 
-    def __next__(self):
+    def __next__(self) -> Union[str, bytes]:
         if self._exhausted:
             raise StopIteration
 

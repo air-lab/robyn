@@ -468,10 +468,10 @@ class Request:
     url: Url
     form_data: dict[str, str]
     files: dict[str, bytes]
-    multipart_parts: list[dict[str, str | bytes | None]]
     ip_addr: str | None
     identity: Identity | None
     session: Any | None
+    multipart_parts: list[dict[str, str | bytes | None]] = ...
 
     def json(self) -> dict | list:
         """
