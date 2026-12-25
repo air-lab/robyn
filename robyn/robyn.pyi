@@ -668,6 +668,7 @@ class WebSocketConnector:
     """
 
     id: str
+    upgrade_identity: str | None
     query_params: QueryParams
 
     async def async_broadcast(self, message: str) -> None:

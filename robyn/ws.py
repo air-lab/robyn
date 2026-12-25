@@ -91,6 +91,11 @@ class WebSocketAdapter:
         return self._connector.id
 
     @property
+    def upgrade_identity(self) -> str | None:
+        """Opaque identity returned by the route guard before HTTP upgrade."""
+        return self._connector.upgrade_identity
+
+    @property
     def query_params(self):
         """Access query parameters from the connection URL."""
         return self._connector.query_params
@@ -107,7 +112,7 @@ def create_websocket_decorator(app_instance):
     backed by Rust channels.
     """
 
-    def websocket(endpoint: str):
+    def websocket(endpoint: str, *, upgrade_guard=None, subprotocol: str | None = None):
         """
         Modern WebSocket decorator.
 
@@ -126,6 +131,12 @@ def create_websocket_decorator(app_instance):
             def on_close(websocket):
                 return "Goodbye"
         """
+
+        if upgrade_guard is not None or subprotocol is not None:
+            if not asyncio.iscoroutinefunction(upgrade_guard) or not subprotocol:
+                raise ValueError("A guarded WebSocket needs an async guard and a subprotocol")
+            if not subprotocol.isascii() or any(not (c.isalnum() or c in "._-") for c in subprotocol):
+                raise ValueError("Invalid WebSocket subprotocol")
 
         def decorator(handler):
             _on_connect_fn = None
@@ -209,6 +220,8 @@ def create_websocket_decorator(app_instance):
                         _logger.exception("Error in WebSocket handler for %s", endpoint)
                     finally:
                         _connection_tasks.pop(conn_id, None)
+                        if upgrade_guard is not None:
+                            await adapter.close()
 
                 task = asyncio.create_task(_run_handler())
                 _connection_tasks[conn_id] = task
@@ -286,7 +299,7 @@ def create_websocket_decorator(app_instance):
                 True,  # is_async
                 len(connect_params),
                 connect_params,
-                {},  # no kwargs needed - DI handled in Python
+                {"upgrade_guard": (subprotocol, upgrade_guard)} if upgrade_guard is not None else {},
             )
 
             # Message handler FunctionInfo (dummy, won't be called in channel mode)

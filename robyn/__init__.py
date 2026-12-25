@@ -345,7 +345,7 @@ class BaseRobyn(ABC):
     def add_web_socket(self, endpoint: str, handlers) -> None:
         self.web_socket_router.add_route(endpoint, handlers)
 
-    def websocket(self, endpoint: str):
+    def websocket(self, endpoint: str, *, upgrade_guard=None, subprotocol: str | None = None):
         """
         Modern WebSocket decorator backed by Rust channels.
 
@@ -364,7 +364,7 @@ class BaseRobyn(ABC):
             def on_close(websocket):
                 return "Goodbye"
         """
-        return create_websocket_decorator(self)(endpoint)
+        return create_websocket_decorator(self)(endpoint, upgrade_guard=upgrade_guard, subprotocol=subprotocol)
 
     def _add_event_handler(self, event_type: Events, handler: Callable) -> None:
         logger.info("Added event %s handler", event_type)

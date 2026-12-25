@@ -1,4 +1,5 @@
 pub mod registry;
+mod upgrade;
 
 use crate::executors::web_socket_executors::execute_ws_function;
 use crate::types::function_info::FunctionInfo;
@@ -30,13 +31,18 @@ pub enum WsPayload {
     Binary(Vec<u8>),
 }
 
+enum Inbox {
+    Standard(mpsc::UnboundedReceiver<Option<WsPayload>>),
+    Guarded(mpsc::Receiver<Option<WsPayload>>),
+}
+
 /// A Rust-backed channel receiver exposed to Python.
 /// Python handlers call `await channel.receive()` to get the next message.
 /// Returns a `str` for text frames, `bytes` for binary frames, or None when
 /// the connection is closed.
 #[pyclass]
 pub struct WebSocketChannel {
-    receiver: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Option<WsPayload>>>>,
+    receiver: Arc<tokio::sync::Mutex<Inbox>>,
 }
 
 #[pymethods]
@@ -48,7 +54,10 @@ impl WebSocketChannel {
         let receiver = self.receiver.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut rx = receiver.lock().await;
-            let next = rx.recv().await;
+            let next = match &mut *rx {
+                Inbox::Standard(queue) => queue.recv().await,
+                Inbox::Guarded(queue) => queue.recv().await,
+            };
             Python::with_gil(|py| match next {
                 Some(Some(WsPayload::Text(text))) => {
                     Ok(Some(text.into_pyobject(py)?.into_any().unbind()))
@@ -66,10 +75,13 @@ impl WebSocketChannel {
 #[pyclass]
 pub struct WebSocketConnector {
     pub id: Uuid,
+    #[pyo3(get)]
+    pub upgrade_identity: Option<String>,
     pub router: HashMap<String, FunctionInfo>,
     pub task_locals: TaskLocals,
     pub registry_addr: Addr<WebSocketRegistry>,
     pub query_params: QueryParams,
+    guarded_sender: Option<mpsc::Sender<Option<WsPayload>>>,
     /// Sender side of the message channel (stays in the Actix actor).
     pub message_sender: Option<mpsc::UnboundedSender<Option<WsPayload>>>,
     /// Receiver side exposed to Python via WebSocketChannel.
@@ -87,8 +99,15 @@ impl Actor for WebSocketConnector {
             addr: addr.clone(),
         });
 
-        let (tx, rx) = mpsc::unbounded_channel::<Option<WsPayload>>();
-        self.message_sender = Some(tx);
+        let rx = if self.upgrade_identity.is_some() {
+            let (tx, rx) = mpsc::channel(8);
+            self.guarded_sender = Some(tx);
+            Inbox::Guarded(rx)
+        } else {
+            let (tx, rx) = mpsc::unbounded_channel();
+            self.message_sender = Some(tx);
+            Inbox::Standard(rx)
+        };
         self.message_channel = Python::with_gil(|py| {
             Some(
                 Py::new(
@@ -111,6 +130,7 @@ impl Actor for WebSocketConnector {
 
     fn stopped(&mut self, ctx: &mut Self::Context) {
         self.message_sender.take();
+        self.guarded_sender.take();
 
         match self.router.get("close") {
             Some(function) => execute_ws_function(function, &self.task_locals, ctx, self),
@@ -126,10 +146,12 @@ impl Clone for WebSocketConnector {
 
         Self {
             id: self.id,
+            upgrade_identity: self.upgrade_identity.clone(),
             router: self.router.clone(),
             task_locals: task_locals_clone,
             registry_addr: self.registry_addr.clone(),
             query_params: self.query_params.clone(),
+            guarded_sender: None,
             message_sender: self.message_sender.clone(),
             message_channel: Python::with_gil(|py| {
                 self.message_channel.as_ref().map(|c| c.clone_ref(py))
@@ -143,6 +165,11 @@ impl Handler<SendText> for WebSocketConnector {
 
     fn handle(&mut self, msg: SendText, ctx: &mut Self::Context) {
         if self.id == msg.recipient_id {
+            if self.upgrade_identity.is_some() && msg.message == "Connection closed" {
+                ctx.close(None);
+                ctx.stop();
+                return;
+            }
             ctx.text(msg.message.clone());
             if msg.message == "Connection closed" {
                 // Close the WebSocket connection
@@ -165,6 +192,23 @@ impl Handler<SendBinary> for WebSocketConnector {
 /// Handler for ws::Message message
 impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WebSocketConnector {
     fn handle(&mut self, msg: Result<ws::Message, ws::ProtocolError>, ctx: &mut Self::Context) {
+        // The guarded protocol accepts complete text frames only. Never log their contents.
+        if let Some(sender) = &self.guarded_sender {
+            match msg {
+                Ok(ws::Message::Ping(data)) => ctx.pong(&data),
+                Ok(ws::Message::Pong(_)) => (),
+                Ok(ws::Message::Text(text)) => {
+                    if sender
+                        .try_send(Some(WsPayload::Text(text.to_string())))
+                        .is_err()
+                    {
+                        ctx.stop();
+                    }
+                }
+                _ => ctx.stop(),
+            }
+            return;
+        }
         match msg {
             Ok(ws::Message::Ping(msg)) => {
                 debug!("Ping message {:?}", msg);
@@ -409,6 +453,13 @@ pub async fn start_web_socket(
     endpoint: String,
     max_frame_size: usize,
 ) -> Result<HttpResponse, Error> {
+    let Some(connect) = router.get("connect") else {
+        return Ok(HttpResponse::InternalServerError().finish());
+    };
+    let permit = match upgrade::authorize(&req, connect, &task_locals).await {
+        Ok(permit) => permit,
+        Err(response) => return Ok(response),
+    };
     let registry_addr = get_or_init_registry_for_endpoint(endpoint);
 
     let mut query_params = QueryParams::new();
@@ -424,19 +475,27 @@ pub async fn start_web_socket(
         }
     }
 
-    ws::WsResponseBuilder::new(
+    let builder = ws::WsResponseBuilder::new(
         WebSocketConnector {
             router,
             task_locals,
             id: Uuid::new_v4(),
+            upgrade_identity: permit.as_ref().map(|p| p.identity.clone()),
             registry_addr,
             query_params,
+            guarded_sender: None,
             message_sender: None,
             message_channel: None,
         },
         &req,
         stream,
-    )
-    .frame_size(max_frame_size)
-    .start()
+    );
+    if let Some(permit) = permit {
+        builder
+            .protocols(&[permit.protocol.as_str()])
+            .frame_size(max_frame_size.min(256 * 1024))
+            .start()
+    } else {
+        builder.frame_size(max_frame_size).start()
+    }
 }
