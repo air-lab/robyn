@@ -35,7 +35,8 @@ fn get_version() -> String {
     env!("CARGO_PKG_VERSION").into()
 }
 
-#[pymodule]
+// The code was never checked for a Python without the GIL; pyo3 0.28 assumes it was unless told.
+#[pymodule(gil_used = true)]
 pub fn robyn(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // the pymodule class/function to make the rustPyFunctions available
     m.add_function(wrap_pyfunction!(get_version, m)?)?;

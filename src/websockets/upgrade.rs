@@ -46,7 +46,7 @@ pub(super) async fn authorize(
     connect: &crate::types::function_info::FunctionInfo,
     locals: &TaskLocals,
 ) -> Result<Option<Permit>, HttpResponse> {
-    let settings = Python::with_gil(|py| {
+    let settings = Python::attach(|py| {
         connect
             .kwargs
             .bind(py)
@@ -59,7 +59,7 @@ pub(super) async fn authorize(
         return Ok(None);
     };
     let (authorization, proof) = credentials(req, &protocol).map_err(reject)?;
-    let future = Python::with_gil(|py| {
+    let future = Python::attach(|py| {
         let result = guard.bind(py).call1((authorization, proof))?;
         pyo3_async_runtimes::into_future_with_locals(locals, result)
     })
@@ -68,7 +68,7 @@ pub(super) async fn authorize(
         .await
         .ok()
         .and_then(Result::ok)
-        .and_then(|value| Python::with_gil(|py| value.extract::<(u16, String)>(py).ok()));
+        .and_then(|value| Python::attach(|py| value.extract::<(u16, String)>(py).ok()));
     match reply {
         Some((101, identity))
             if !identity.is_empty()

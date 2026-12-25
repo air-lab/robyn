@@ -58,7 +58,7 @@ impl WebSocketChannel {
                 Inbox::Standard(queue) => queue.recv().await,
                 Inbox::Guarded(queue) => queue.recv().await,
             };
-            Python::with_gil(|py| match next {
+            Python::attach(|py| match next {
                 Some(Some(WsPayload::Text(text))) => {
                     Ok(Some(text.into_pyobject(py)?.into_any().unbind()))
                 }
@@ -108,7 +108,7 @@ impl Actor for WebSocketConnector {
             self.message_sender = Some(tx);
             Inbox::Standard(rx)
         };
-        self.message_channel = Python::with_gil(|py| {
+        self.message_channel = Python::attach(|py| {
             Some(
                 Py::new(
                     py,
@@ -142,7 +142,7 @@ impl Actor for WebSocketConnector {
 
 impl Clone for WebSocketConnector {
     fn clone(&self) -> Self {
-        let task_locals_clone = Python::with_gil(|py| self.task_locals.clone_ref(py));
+        let task_locals_clone = self.task_locals.clone();
 
         Self {
             id: self.id,
@@ -153,7 +153,7 @@ impl Clone for WebSocketConnector {
             query_params: self.query_params.clone(),
             guarded_sender: None,
             message_sender: self.message_sender.clone(),
-            message_channel: Python::with_gil(|py| {
+            message_channel: Python::attach(|py| {
                 self.message_channel.as_ref().map(|c| c.clone_ref(py))
             }),
         }

@@ -260,8 +260,8 @@ struct PythonStreamState {
 impl Drop for PythonStreamState {
     fn drop(&mut self) {
         // `Py::clone` requires the GIL, so bind the stored pointer inside the
-        // with_gil block instead of cloning it outside.
-        Python::with_gil(|py| {
+        // attach block instead of cloning it outside.
+        Python::attach(|py| {
             let generator = self.generator.bind(py);
             match generator.hasattr("abandon") {
                 Ok(true) => {
@@ -482,7 +482,7 @@ impl PyStreamingResponse {
         let media_type = media_type.unwrap_or_else(|| "text/event-stream".to_string());
 
         let headers_output: Py<Headers> = if let Some(headers) = headers {
-            if let Ok(headers_dict) = headers.downcast::<PyDict>() {
+            if let Ok(headers_dict) = headers.cast::<PyDict>() {
                 let headers = Headers::new(Some(headers_dict));
                 Py::new(py, headers)?
             } else if let Ok(headers) = headers.extract::<Py<Headers>>() {
@@ -550,7 +550,7 @@ impl PyResponse {
         check_body_type(py, &description)?;
 
         let headers_output: Py<Headers> = if let Some(headers) = headers {
-            if let Ok(headers_dict) = headers.downcast::<PyDict>() {
+            if let Ok(headers_dict) = headers.cast::<PyDict>() {
                 // Here you'd have logic to create a Headers instance from a PyDict
                 // For simplicity, let's assume you have a method `from_dict` on Headers for this
                 let headers = Headers::new(Some(headers_dict)); // Hypothetical method

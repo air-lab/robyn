@@ -223,7 +223,7 @@ impl Server {
         let excluded_response_headers_paths = self.excluded_response_headers_paths.clone();
 
         let _ = TASK_LOCALS.get_or_try_init(|| {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 pyo3_async_runtimes::TaskLocals::new(event_loop.clone().into()).copy_context(py)
             })
         });
@@ -249,7 +249,7 @@ impl Server {
 
         thread::spawn(move || {
             actix_web::rt::System::new().block_on(async move {
-                let task_locals = Python::with_gil(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
+                let task_locals = TASK_LOCALS.get().unwrap().clone();
                 execute_startup_handler(startup_handler, &task_locals)
                     .await
                     .unwrap();
@@ -327,8 +327,7 @@ impl Server {
                             &endpoint,
                             web::get().to(move |stream: web::Payload, req: HttpRequest| {
                                 let endpoint_copy = endpoint_for_closure.clone();
-                                let task_locals =
-                                    Python::with_gil(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
+                                let task_locals = TASK_LOCALS.get().unwrap().clone();
                                 start_web_socket(
                                     req,
                                     stream,
@@ -378,8 +377,7 @@ impl Server {
 
                                 // Normal path: dynamic routes (and const routes when middlewares exist) require Python
                                 let req_ref = req.clone();
-                                let task_locals =
-                                    Python::with_gil(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
+                                let task_locals = TASK_LOCALS.get().unwrap().clone();
                                 let response = pyo3_async_runtimes::tokio::scope_local(
                                     task_locals,
                                     async move {
@@ -425,20 +423,19 @@ impl Server {
         if event_loop.is_err() {
             if let Some(function) = shutdown_handler {
                 if function.is_async {
-                    let task_locals =
-                        Python::with_gil(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
+                    let task_locals = TASK_LOCALS.get().unwrap().clone();
 
                     pyo3_async_runtimes::tokio::run_until_complete(
                         task_locals.event_loop(_py),
                         pyo3_async_runtimes::into_future_with_locals(
-                            &task_locals.clone_ref(_py),
+                            &task_locals,
                             function.handler.bind(_py).call0()?,
                         )
                         .unwrap(),
                     )
                     .unwrap();
                 } else {
-                    Python::with_gil(|py| function.handler.call0(py))?;
+                    Python::attach(|py| function.handler.call0(py))?;
                 }
             }
 
@@ -564,7 +561,7 @@ impl Server {
 
         endpoint_prefixed_with_method.push_str(route);
 
-        Python::with_gil(|py| {
+        Python::attach(|py| {
             self.middleware_router
                 .add_route(
                     py,
@@ -898,7 +895,7 @@ fn set_path_params(
 }
 
 fn get_traceback(error: &PyErr) -> String {
-    Python::with_gil(|py| -> String {
+    Python::attach(|py| -> String {
         if let Some(traceback) = error.traceback(py) {
             let msg = match traceback.format() {
                 Ok(msg) => format!("\n{msg} {error}"),

@@ -29,8 +29,16 @@ Robyn 0.88.0 locks actix-web 4.11.0 and actix-http 3.11.0, which have published 
 - The `io-uring` cargo feature is gone, because actix removed the feature it switched on.
 - A request without `Host`, with two `Host` or `Content-Type` fields, or with both `Content-Length` and
   `Transfer-Encoding` answers 400. So does a body the client cut short.
-- pyo3 stays at 0.27.2. Its two advisories concern `nth` on list and tuple iterators and
-  `PyCFunction::new_closure`; Robyn's own source calls neither.
+
+## pyo3
+
+Robyn 0.88.0 uses pyo3 0.27.2, which has two published advisories: RUSTSEC-2026-0176, an out-of-bounds read in `nth`
+of list and tuple iterators, and RUSTSEC-2026-0177, a missing `Sync` bound of `PyCFunction::new_closure`. Robyn's own
+source calls neither. The branch uses pyo3 and pyo3-async-runtimes 0.30 and pythonize 0.30.
+
+- The classes that Rust reads from Python by value say so (`from_py_object`); pyo3 no longer derives it.
+- The module still declares that it needs the GIL (`gil_used = true`), as it did by default until pyo3 0.28. Its code
+  was never checked for a Python without the GIL.
 
 ## Request bodies
 

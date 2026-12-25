@@ -37,7 +37,7 @@ pub struct BodyStreamLimits {
     pub length_required: bool,
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug)]
 pub struct FunctionInfo {
     #[pyo3(get, set)]
@@ -98,7 +98,7 @@ impl FunctionInfo {
 
 impl Clone for FunctionInfo {
     fn clone(&self) -> Self {
-        Python::with_gil(|py| Self {
+        Python::attach(|py| Self {
             handler: self.handler.clone_ref(py),
             is_async: self.is_async,
             number_of_params: self.number_of_params,

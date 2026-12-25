@@ -34,7 +34,7 @@ fn parse_same_site(value: &str) -> Result<SameSite, CookieError> {
 }
 
 /// A cookie with optional attributes following RFC 6265
-#[pyclass(name = "Cookie")]
+#[pyclass(name = "Cookie", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Cookie {
     #[pyo3(get, set)]
@@ -143,7 +143,7 @@ impl Cookie {
 }
 
 /// A collection of cookies keyed by name
-#[pyclass(name = "Cookies")]
+#[pyclass(name = "Cookies", from_py_object)]
 #[derive(Debug, Clone, Default)]
 pub struct Cookies {
     pub cookies: HashMap<String, Cookie>,

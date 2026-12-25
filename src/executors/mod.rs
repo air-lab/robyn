@@ -88,11 +88,11 @@ fn response_from_bytes(body: Vec<u8>, headers: Headers) -> Response {
 fn extract_response_type_fast(output: &Bound<'_, PyAny>) -> PyResult<ResponseType> {
     let py = output.py();
 
-    // 1. PyResponse pyclass downcast — zero getattr calls.
-    //    `downcast_exact` (not `downcast`) so that user `Response` subclasses
+    // 1. PyResponse pyclass cast — zero getattr calls.
+    //    `cast_exact` (not `cast`) so that user `Response` subclasses
     //    with overridden properties fall through to the getattr-based slow
     //    path below, preserving their custom read semantics.
-    if let Ok(py_resp) = output.downcast_exact::<PyResponse>() {
+    if let Ok(py_resp) = output.cast_exact::<PyResponse>() {
         let borrowed = py_resp.borrow();
         let description =
             crate::types::get_description_from_pyobject(borrowed.description.bind(py))?;
@@ -109,29 +109,29 @@ fn extract_response_type_fast(output: &Bound<'_, PyAny>) -> PyResult<ResponseTyp
     }
 
     // 2. Bare dict/list — serialize via orjson directly in Rust.
-    //    Uses subclass-aware `downcast` to match the Python router's
+    //    Uses subclass-aware `cast` to match the Python router's
     //    `isinstance(res, (dict, list, ...))` check; orjson serializes
     //    dict/list subclasses as their base type by default.
-    if output.downcast::<PyDict>().is_ok() || output.downcast::<PyList>().is_ok() {
+    if output.cast::<PyDict>().is_ok() || output.cast::<PyList>().is_ok() {
         let dumps = orjson_dumps(py)?;
         let encoded = dumps.call1((output,))?;
-        let bytes = encoded.downcast::<PyBytes>()?.as_bytes().to_vec();
+        let bytes = encoded.cast::<PyBytes>()?.as_bytes().to_vec();
         return Ok(ResponseType::Standard(response_from_bytes(
             bytes,
             json_headers(),
         )));
     }
 
-    // 3. Bare str/bytes — `downcast` (subclass-aware) to match the Python
+    // 3. Bare str/bytes — `cast` (subclass-aware) to match the Python
     //    router's `isinstance` gate.
-    if let Ok(s) = output.downcast::<PyString>() {
+    if let Ok(s) = output.cast::<PyString>() {
         let bytes = s.to_string().into_bytes();
         return Ok(ResponseType::Standard(response_from_bytes(
             bytes,
             text_plain_headers(),
         )));
     }
-    if let Ok(b) = output.downcast::<PyBytes>() {
+    if let Ok(b) = output.cast::<PyBytes>() {
         let bytes = b.as_bytes().to_vec();
         return Ok(ResponseType::Standard(response_from_bytes(
             bytes,
@@ -376,7 +376,7 @@ pub async fn execute_startup_handler(
 ) -> Result<()> {
     if let Some(function) = event_handler {
         if function.is_async {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 pyo3_async_runtimes::into_future_with_locals(
                     task_locals,
                     function.handler.bind(py).call0()?,
@@ -384,7 +384,7 @@ pub async fn execute_startup_handler(
             })?
             .await?;
         } else {
-            Python::with_gil(|py| function.handler.call0(py))?;
+            Python::attach(|py| function.handler.call0(py))?;
         }
     }
     Ok(())
