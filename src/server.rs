@@ -18,6 +18,7 @@ use crate::types::response::{RefusedResponse, Response, ResponseType};
 use crate::types::HttpMethod;
 use crate::websockets::start_web_socket;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
@@ -44,6 +45,23 @@ const MAX_BUFFERED_SIZE: &str = "ROBYN_MAX_BUFFERED_SIZE";
 const DEFAULT_MAX_BUFFERED_SIZE: usize = 128 * 1024 * 1024;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Give this thread one Python thread state for its whole life. Without it every `Python::attach` of a
+/// server thread makes a new thread state and destroys it again, several times per request.
+fn keep_thread_state() {
+    thread_local! {
+        static KEPT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    if !KEPT.replace(true) {
+        // SAFETY: the interpreter runs while the server does. The state taken here is never released, so
+        // `PyGILState_Ensure` finds it on every later call; `PyEval_SaveThread` only lets the GIL go.
+        unsafe {
+            pyo3::ffi::PyGILState_Ensure();
+            pyo3::ffi::PyEval_SaveThread();
+        }
+    }
+}
 
 /// Read a byte size from the environment; `None` when the variable is not set.
 fn size_from_env(name: &str) -> PyResult<Option<usize>> {
@@ -239,6 +257,8 @@ impl Server {
                 }
 
                 HttpServer::new(move || {
+                    keep_thread_state();
+
                     let mut app = App::new();
 
                     let directories = directories.read().unwrap();
