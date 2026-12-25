@@ -1,6 +1,8 @@
 use actix_multipart::Multipart;
 use actix_web::{
-    web::{self, BytesMut},
+    error::{ErrorBadRequest, ErrorPayloadTooLarge, PayloadError},
+    http::header,
+    web::{self, Bytes, BytesMut},
     Error, HttpRequest,
 };
 use futures_util::StreamExt as _;
@@ -8,10 +10,92 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use pyo3::{exceptions::PyValueError, prelude::*, IntoPyObject};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use crate::types::{check_body_type, get_body_from_pyobject, Url};
 
 use super::{headers::Headers, identity::Identity, multimap::QueryParams};
+
+struct CountedPayload<S> {
+    inner: S,
+    total: usize,
+    limit: usize,
+}
+
+impl<S> CountedPayload<S> {
+    fn new(inner: S, limit: usize) -> Self {
+        Self {
+            inner,
+            total: 0,
+            limit,
+        }
+    }
+}
+
+impl<S> futures_util::Stream for CountedPayload<S>
+where
+    S: futures_util::Stream<Item = Result<Bytes, actix_web::error::PayloadError>> + Unpin,
+{
+    type Item = Result<Bytes, actix_web::error::PayloadError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                let Some(total) = self.total.checked_add(chunk.len()) else {
+                    return Poll::Ready(Some(Err(actix_web::error::PayloadError::Overflow)));
+                };
+
+                if total > self.limit {
+                    return Poll::Ready(Some(Err(actix_web::error::PayloadError::Overflow)));
+                }
+
+                self.total = total;
+
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            other => other,
+        }
+    }
+}
+
+/// Refuse a body whose declared length is over `limit` before one byte of it is read.
+/// A body without `Content-Length` (chunked transfer) is bounded by `CountedPayload` instead.
+fn validate_declared_length(req: &HttpRequest, limit: usize) -> Result<(), Error> {
+    let Some(value) = req.headers().get(header::CONTENT_LENGTH) else {
+        return Ok(());
+    };
+
+    let length = value
+        .to_str()
+        .map_err(|_| ErrorBadRequest("Invalid Content-Length header"))?
+        .parse::<usize>()
+        .map_err(|_| ErrorBadRequest("Invalid Content-Length header"))?;
+
+    if length > limit {
+        return Err(ErrorPayloadTooLarge(
+            "Request body exceeds the configured limit",
+        ));
+    }
+
+    Ok(())
+}
+
+/// A body over its cap is the client's 413; any other broken stream is the client's 400, never a panic.
+fn map_payload_error(error: PayloadError) -> Error {
+    match error {
+        PayloadError::Overflow => ErrorPayloadTooLarge("Request body exceeds the configured limit"),
+        _ => ErrorBadRequest("Invalid request body"),
+    }
+}
+
+/// The multipart parser wraps the payload error; unwrap it so both body shapes answer alike.
+fn map_multipart_error(error: actix_multipart::MultipartError) -> Error {
+    match error {
+        actix_multipart::MultipartError::Payload(payload_error) => map_payload_error(payload_error),
+        _ => ErrorBadRequest("Invalid multipart body"),
+    }
+}
 
 /// One part of a multipart body. Python sees it as a dict, so a request that a `before_request` hook
 /// returns is read back by key.
@@ -93,6 +177,7 @@ impl<'py> IntoPyObject<'py> for Request {
             item.set_item("name", part.name)?;
             item.set_item("filename", part.filename)?;
             item.set_item("content_type", part.content_type)?;
+
             item.set_item("content", PyBytes::new(py, &part.content))?;
 
             multipart_parts.append(item)?;
@@ -126,11 +211,11 @@ async fn handle_multipart(
     // Iterate over multipart stream
 
     while let Some(item) = payload.next().await {
-        let mut field = item?;
+        let mut field = item.map_err(map_multipart_error)?;
 
         let mut data = Vec::new();
         while let Some(chunk) = field.next().await {
-            let data_chunk = chunk?;
+            let data_chunk = chunk.map_err(map_multipart_error)?;
             data.extend_from_slice(&data_chunk);
         }
 
@@ -163,10 +248,14 @@ async fn handle_multipart(
 }
 
 impl Request {
+    /// Build the Python-facing request. Every body is read through a `CountedPayload`, so no
+    /// request holds more than its cap in memory: `max_payload_size` (`ROBYN_MAX_PAYLOAD_SIZE`).
+    /// Over the cap the read stops with 413; a broken stream answers 400.
     pub async fn from_actix_request(
         req: &HttpRequest,
-        mut payload: web::Payload,
+        payload: web::Payload,
         global_headers: &Headers,
+        max_payload_size: usize,
     ) -> Result<Self, Error> {
         let mut query_params: QueryParams = QueryParams::new();
         let mut form_data: HashMap<String, String> = HashMap::new();
@@ -187,13 +276,17 @@ impl Request {
         let mut headers = Headers::from_actix_headers(req.headers());
         headers.extend(global_headers);
 
+        validate_declared_length(req, max_payload_size)?;
+
         let body: Vec<u8> = if headers.contains(String::from("content-type"))
             && headers
                 .get(String::from("content-type"))
                 .is_some_and(|val| val.contains("multipart/form-data"))
         {
-            let multipart = Multipart::new(req.headers(), payload);
             let mut body_local: Vec<u8> = Vec::new();
+
+            let counted_payload = CountedPayload::new(payload, max_payload_size);
+            let multipart = Multipart::new(req.headers(), counted_payload);
 
             handle_multipart(
                 multipart,
@@ -207,10 +300,12 @@ impl Request {
             body_local
         } else {
             let mut body_local = BytesMut::new();
-            while let Some(chunk) = payload.next().await {
-                let chunk = chunk.expect("Failed to read chunk from payload");
-                body_local.extend_from_slice(&chunk);
+            let mut counted_payload = CountedPayload::new(payload, max_payload_size);
+
+            while let Some(chunk) = counted_payload.next().await {
+                body_local.extend_from_slice(&chunk.map_err(map_payload_error)?);
             }
+
             body_local.freeze().to_vec()
         };
 
@@ -378,5 +473,76 @@ fn json_value_to_py_with_depth(py: Python, value: &Value, depth: usize) -> PyRes
             }
             Ok(dict.into_pyobject(py)?.into_any().unbind())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::stream;
+
+    #[tokio::test]
+    async fn counted_payload_accepts_chunked_body_within_limit() {
+        let chunks = vec![
+            Ok(Bytes::from_static(b"first")),
+            Ok(Bytes::from_static(b"second")),
+        ];
+        let mut payload = CountedPayload::new(stream::iter(chunks), 11);
+
+        assert_eq!(
+            payload.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"first")
+        );
+        assert_eq!(
+            payload.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"second")
+        );
+        assert!(payload.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn counted_payload_rejects_chunked_body_overrun() {
+        let chunks = vec![
+            Ok(Bytes::from_static(b"first")),
+            Ok(Bytes::from_static(b"second")),
+        ];
+        let mut payload = CountedPayload::new(stream::iter(chunks), 10);
+
+        assert!(payload.next().await.unwrap().is_ok());
+        assert!(matches!(
+            payload.next().await,
+            Some(Err(actix_web::error::PayloadError::Overflow))
+        ));
+    }
+
+    #[test]
+    fn declared_length_over_the_cap_is_refused_before_reading() {
+        let request = actix_web::test::TestRequest::default()
+            .insert_header((header::CONTENT_LENGTH, "11"))
+            .to_http_request();
+
+        let refused = validate_declared_length(&request, 10).unwrap_err();
+
+        assert_eq!(
+            refused.as_response_error().status_code(),
+            actix_web::http::StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert!(validate_declared_length(&request, 11).is_ok());
+    }
+
+    #[test]
+    fn broken_body_streams_answer_client_statuses() {
+        assert_eq!(
+            map_payload_error(PayloadError::Overflow)
+                .as_response_error()
+                .status_code(),
+            actix_web::http::StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            map_payload_error(PayloadError::Incomplete(None))
+                .as_response_error()
+                .status_code(),
+            actix_web::http::StatusCode::BAD_REQUEST
+        );
     }
 }

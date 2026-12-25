@@ -29,7 +29,7 @@ use actix_files::Files;
 use actix_http::KeepAlive;
 use actix_web::*;
 
-use log::error;
+use log::{debug, error};
 use once_cell::sync::OnceCell;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -40,6 +40,34 @@ const MAX_PAYLOAD_SIZE: &str = "ROBYN_MAX_PAYLOAD_SIZE";
 const DEFAULT_MAX_PAYLOAD_SIZE: usize = 1_000_000; // 1Mb
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Answer a client-caused body refusal (413 over the cap, 400 for a broken stream) in the Airley
+/// error shape `{"message", "code"}`. Any other parse failure stays a 500.
+fn request_body_error_response(error: &actix_web::Error) -> Option<Response> {
+    let (status_code, body): (u16, &[u8]) = match error.as_response_error().status_code() {
+        actix_web::http::StatusCode::BAD_REQUEST => (
+            400,
+            br#"{"message":"Invalid request body","code":"INVALID_REQUEST_BODY"}"#,
+        ),
+        actix_web::http::StatusCode::PAYLOAD_TOO_LARGE => (
+            413,
+            br#"{"message":"Request body exceeds the configured limit","code":"PAYLOAD_TOO_LARGE"}"#,
+        ),
+        _ => return None,
+    };
+
+    let mut headers = Headers::new(None);
+    headers.set("content-type".to_string(), "application/json".to_string());
+
+    Some(Response {
+        status_code,
+        response_type: "json".to_string(),
+        headers,
+        description: body.to_vec(),
+        file_path: None,
+        cookies: Cookies::new(),
+    })
+}
 
 #[derive(Clone)]
 struct Directory {
@@ -274,6 +302,7 @@ impl Server {
                                             global_response_headers,
                                             response_headers_exclude_paths,
                                             req,
+                                            max_payload_size,
                                         )
                                         .await
                                     },
@@ -489,6 +518,7 @@ async fn index(
     global_response_headers: web::Data<Arc<Headers>>,
     excluded_response_headers_paths: web::Data<Option<Vec<String>>>,
     req: HttpRequest,
+    max_payload_size: usize,
 ) -> ResponseType {
     if !HttpMethod::is_supported(req.method()) {
         return ResponseType::Standard(Response::method_not_allowed(None));
@@ -500,10 +530,30 @@ async fn index(
     };
 
     let mut request: Request =
-        match Request::from_actix_request(&req, payload, &global_request_headers).await {
+        match Request::from_actix_request(&req, payload, &global_request_headers, max_payload_size)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
+                // A refused body is the client's error: keep it out of the error log so an
+                // oversized-body flood cannot also flood the log.
+                if let Some(mut response) = request_body_error_response(&e) {
+                    debug!("Refused request body for `{}`: {}", req.path(), e);
+
+                    let is_excluded = excluded_response_headers_paths
+                        .get_ref()
+                        .as_ref()
+                        .is_some_and(|paths| paths.iter().any(|path| path == req.path()));
+
+                    if !is_excluded {
+                        response.headers.set_missing(&global_response_headers);
+                    }
+
+                    return ResponseType::Standard(response);
+                }
+
                 error!("Failed to parse request for `{}`: {}", req.path(), e);
+
                 return ResponseType::Standard(Response::internal_server_error(None));
             }
         };
