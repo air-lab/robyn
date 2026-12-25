@@ -56,6 +56,7 @@ pub fn robyn(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBodyPart>()?;
     m.add_class::<PyResponse>()?;
     m.add_class::<PyStreamingResponse>()?;
+    m.add_class::<types::stream_sink::StreamSink>()?;
     m.add_class::<Url>()?;
     m.add_class::<QueryParams>()?;
     m.add_class::<MiddlewareType>()?;

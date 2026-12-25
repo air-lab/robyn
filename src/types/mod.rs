@@ -13,6 +13,7 @@ pub mod identity;
 pub mod multimap;
 pub mod request;
 pub mod response;
+pub mod stream_sink;
 
 #[pyclass]
 #[allow(clippy::upper_case_acronyms)]

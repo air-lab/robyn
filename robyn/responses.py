@@ -5,9 +5,15 @@ import mimetypes
 import os
 import threading
 import weakref
+from contextvars import Context
 from typing import AsyncGenerator, Generator, Optional, Union
 
-from robyn.robyn import Headers, Response
+from robyn.robyn import Headers, Response, StreamSink
+
+logger = logging.getLogger(__name__)
+
+# asyncio keeps only a weak reference to a task; a stream that nobody else refers to must not vanish mid-way.
+_running_streams: set[asyncio.Task[None]] = set()
 
 
 class FileResponse:
@@ -74,7 +80,12 @@ _STREAM_END = _StreamEnd()
 
 
 class AsyncGeneratorWrapper:
-    """Drive an async generator through Robyn's synchronous streaming protocol.
+    """Feed a response from an async generator.
+
+    The server calls ``stream_into``: one task on the owning loop runs the generator and pushes every
+    chunk into the server's sink, so an open stream that waits for its next event costs no thread.
+    Iterating the wrapper steps the generator from the calling thread instead, one blocking step per
+    chunk; ``TestClient`` reads a response that way.
 
     The generator is driven on the event loop that was running when the
     ``StreamingResponse`` was constructed — i.e. the handler's loop. That keeps
@@ -94,6 +105,10 @@ class AsyncGeneratorWrapper:
     is unwound deterministically instead of outliving the response and holding
     upstream resources (database sessions, HTTP connections, admission slots).
     """
+
+    _streaming = False
+    _task: Optional["asyncio.Task[None]"] = None
+    _task_started = False
 
     def __init__(self, async_gen: AsyncGenerator[Union[str, bytes], None]):
         self._async_gen = async_gen
@@ -136,6 +151,63 @@ class AsyncGeneratorWrapper:
     def _stop_loop(loop):
         if not loop.is_closed():
             loop.call_soon_threadsafe(loop.stop)
+
+    def stream_into(self, sink: StreamSink) -> None:
+        """Start the task that runs the generator into ``sink``, and return at once. Safe from any thread."""
+        self._streaming = True
+        # An empty context, as every step of the generator had before: the context of the handler may
+        # hold what ended with it, a database transaction for example.
+        self._loop.call_soon_threadsafe(self._start_task, sink, context=Context())
+
+    def _start_task(self, sink: StreamSink) -> None:
+        self._task = self._loop.create_task(self._run_into(sink))
+        _running_streams.add(self._task)
+        self._task.add_done_callback(_running_streams.discard)
+
+    async def _run_into(self, sink: StreamSink) -> None:
+        """Push every chunk; a full sink makes the generator wait, a closed one ends it."""
+        self._task_started = True
+        completed = False
+
+        try:
+            if not self._abandoned:
+                async for chunk in self._async_gen:
+                    accepted = sink.send(chunk)
+
+                    if accepted is not True and (accepted is False or not await accepted):
+                        break
+                else:
+                    completed = True
+        except asyncio.CancelledError:
+            if not self._abandoned:
+                raise
+        except Exception:
+            logger.exception("The generator of a streaming response failed")
+        finally:
+            sink.close()
+
+            if not completed:
+                await self._close_generator()
+
+            self._finish()
+
+    async def _close_generator(self) -> None:
+        """Let the generator run its cleanup on its own loop."""
+        aclose = getattr(self._async_gen, "aclose", None)
+
+        if aclose is None:
+            return
+
+        try:
+            await aclose()
+        except Exception:
+            logger.exception("Failed to close an abandoned response stream")
+
+    def _stop_task(self) -> None:
+        # A task that has not started sees the flag itself; cancelled now, it would never run, and the
+        # generator would never be closed.
+        if self._task is not None and self._task_started and not self._task.done():
+            self._task.cancel()
 
     def __iter__(self) -> "AsyncGeneratorWrapper":
         return self
@@ -239,6 +311,14 @@ class AsyncGeneratorWrapper:
             in_flight.cancel()
 
         if exhausted:
+            return
+
+        if self._streaming:
+            try:
+                self._loop.call_soon_threadsafe(self._stop_task)
+            except RuntimeError:
+                logger.error("Cannot close an abandoned stream because its event loop is closed")
+
             return
 
         abandon_coro = self._abandon(settled)

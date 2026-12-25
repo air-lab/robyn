@@ -23,6 +23,7 @@ use crate::types::{check_body_type, check_description_type, get_description_from
 use super::cookie::{Cookie, Cookies};
 use super::headers::Headers;
 use super::request::SharedPayload;
+use super::stream_sink::{chunk_bytes, StreamSink};
 
 /// RFC 9112 section 9.6: after a refusal the server keeps reading and dropping the rest of the
 /// body before it closes, so the client can read the answer instead of losing it to a TCP reset.
@@ -273,55 +274,72 @@ impl Drop for PythonStreamState {
     }
 }
 
+/// The body of a streaming response. An async generator pushes its chunks from a task on its own loop
+/// (`StreamSink`), so any number of streams may wait for their next event at once. A sync generator
+/// blocks while it works, so each of its steps runs on a thread of the blocking pool.
 fn create_python_stream(
     generator: Py<PyAny>,
-) -> Pin<Box<dyn Stream<Item = Result<Bytes, actix_web::Error>> + Send>> {
-    Box::pin(futures::stream::unfold(
-        PythonStreamState { generator },
-        |state| async move {
-            // Give the worker thread its own GIL-guarded reference to the
-            // generator. The state itself stays owned by the stream so that, if
-            // the client disconnects mid-iteration, dropping the stream runs
-            // `PythonStreamState::drop` and cancels the in-flight step. Cloning
-            // a `Py` pointer outside the GIL would panic, so this runs under it.
-            let worker_ref = Python::with_gil(|py| state.generator.clone_ref(py));
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, actix_web::Error>>>> {
+    let pushed = Python::attach(|py| -> PyResult<_> {
+        let generator = generator.bind(py);
 
-            let next_chunk = tokio::task::spawn_blocking(move || {
-                Python::with_gil(|py| {
-                    let gen = worker_ref.bind(py);
+        if !generator.hasattr("stream_into")? {
+            return Ok(None);
+        }
 
-                    match gen.call_method0("__next__") {
-                        Ok(value) => {
-                            // Accept both `bytes` (used as-is) and `str` (UTF-8 encoded)
-                            // chunks, so binary streaming works too (#1236).
-                            if let Ok(py_bytes) = value.downcast::<PyBytes>() {
-                                Some(py_bytes.as_bytes().to_vec())
-                            } else if let Ok(s) = value.extract::<String>() {
-                                Some(s.into_bytes())
-                            } else {
-                                log::error!(
-                                    "StreamingResponse generator yielded a value that is neither str nor bytes; ending stream"
-                                );
-                                None
-                            }
-                        }
-                        Err(e) => {
-                            if !e.is_instance_of::<pyo3::exceptions::PyStopIteration>(py) {
-                                log::error!("Generator error: {}", e);
-                            }
-                            None
-                        }
+        let (sink, chunks) = StreamSink::new();
+        generator.call_method1("stream_into", (sink,))?;
+
+        Ok(Some(chunks))
+    });
+
+    // From here on the state owns the generator: dropping the stream abandons it.
+    let state = PythonStreamState { generator };
+
+    match pushed {
+        Ok(Some(chunks)) => Box::pin(futures::stream::unfold(
+            (chunks, state),
+            |(mut chunks, state)| async move {
+                let chunk = chunks.recv().await?;
+
+                Some((Ok(chunk), (chunks, state)))
+            },
+        )),
+        Ok(None) => Box::pin(futures::stream::unfold(state, step_sync_generator)),
+        Err(error) => {
+            log::error!("Failed to start a streaming response: {}", error);
+
+            Box::pin(futures::stream::empty())
+        }
+    }
+}
+
+/// Run one `__next__` on the blocking pool; the stream ends when the generator does, or fails.
+async fn step_sync_generator(
+    state: PythonStreamState,
+) -> Option<(Result<Bytes, actix_web::Error>, PythonStreamState)> {
+    // The state stays with the stream, so a client that leaves mid-step drops it at once.
+    let generator = Python::attach(|py| state.generator.clone_ref(py));
+    let step = tokio::task::spawn_blocking(move || {
+        Python::attach(|py| {
+            let chunk = generator
+                .bind(py)
+                .call_method0("__next__")
+                .and_then(|chunk| chunk_bytes(&chunk));
+
+            match chunk {
+                Ok(chunk) => Some(chunk),
+                Err(e) => {
+                    if !e.is_instance_of::<pyo3::exceptions::PyStopIteration>(py) {
+                        log::error!("Generator error: {}", e);
                     }
-                })
-            })
-            .await;
-
-            match next_chunk {
-                Ok(Some(bytes_value)) => Some((Ok(Bytes::from(bytes_value)), state)),
-                _ => None,
+                    None
+                }
             }
-        },
-    ))
+        })
+    });
+
+    Some((Ok(step.await.ok()??), state))
 }
 
 /// Default sentinel for the `description`/`body` constructor args.

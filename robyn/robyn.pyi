@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, overload
+from typing import Any, Awaitable, Callable, overload
 
 def get_version() -> str:
     pass
@@ -532,6 +532,17 @@ class Request:
             ValueError: If the body is not valid JSON.
         """
         pass
+
+class StreamSink:
+    """The server's end of a streamed response, handed to ``AsyncGeneratorWrapper.stream_into``."""
+
+    def send(self, chunk: str | bytes) -> bool | Awaitable[bool]:
+        """Take one chunk: True when taken, False when the client is gone, an awaitable of either when the
+        client reads slower than the generator produces."""
+
+    def close(self) -> None:
+        """End the response after the chunks already taken."""
+
 
 @dataclass
 class Response:

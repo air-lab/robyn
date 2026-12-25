@@ -43,6 +43,7 @@ const MAX_PAYLOAD_SIZE: &str = "ROBYN_MAX_PAYLOAD_SIZE";
 const DEFAULT_MAX_PAYLOAD_SIZE: usize = 1_000_000; // 1Mb
 const MAX_BUFFERED_SIZE: &str = "ROBYN_MAX_BUFFERED_SIZE";
 const DEFAULT_MAX_BUFFERED_SIZE: usize = 128 * 1024 * 1024;
+const MAX_BLOCKING_THREADS: usize = 512;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -402,6 +403,9 @@ impl Server {
                 })
                 .keep_alive(KeepAlive::Os)
                 .workers(workers)
+                // actix gives each worker 512 / CPU cores threads, 10 on a 48-core machine. Files and
+                // sync generators run on them; the threads are made on demand and end when idle.
+                .worker_max_blocking_threads(MAX_BLOCKING_THREADS)
                 .client_request_timeout(client_timeout)
                 .listen(raw_socket.into())
                 .unwrap()
