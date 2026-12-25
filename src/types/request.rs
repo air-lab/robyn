@@ -13,6 +13,18 @@ use crate::types::{check_body_type, get_body_from_pyobject, Url};
 
 use super::{headers::Headers, identity::Identity, multimap::QueryParams};
 
+/// One part of a multipart body. Python sees it as a dict, so a request that a `before_request` hook
+/// returns is read back by key.
+#[derive(Default, Debug, Clone, FromPyObject)]
+#[pyo3(from_item_all)]
+pub struct MultipartPart {
+    pub name: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    #[pyo3(from_py_with = get_body_from_pyobject)]
+    pub content: Vec<u8>,
+}
+
 #[derive(Default, Debug, Clone, FromPyObject)]
 pub struct Request {
     pub query_params: QueryParams,
@@ -27,6 +39,7 @@ pub struct Request {
     pub identity: Option<Identity>,
     pub form_data: Option<HashMap<String, String>>,
     pub files: Option<HashMap<String, Vec<u8>>>,
+    pub multipart_parts: Option<Vec<MultipartPart>>,
     // A Python session object (robyn.session.Session) shared by reference across
     // the before_request / handler / after_request phases, so in-handler mutations
     // are visible when the cookie is written back. Set by configure_sessions().
@@ -74,6 +87,17 @@ impl<'py> IntoPyObject<'py> for Request {
             _ => PyDict::new(py).into(),
         };
 
+        let multipart_parts = PyList::empty(py);
+        for part in self.multipart_parts.unwrap_or_default() {
+            let item = PyDict::new(py);
+            item.set_item("name", part.name)?;
+            item.set_item("filename", part.filename)?;
+            item.set_item("content_type", part.content_type)?;
+            item.set_item("content", PyBytes::new(py, &part.content))?;
+
+            multipart_parts.append(item)?;
+        }
+
         let request = PyRequest {
             query_params: self.query_params,
             path_params,
@@ -85,6 +109,7 @@ impl<'py> IntoPyObject<'py> for Request {
             identity: self.identity,
             form_data,
             files,
+            multipart_parts: multipart_parts.into(),
             session: self.session,
         };
         Ok(Py::new(py, request)?.into_bound(py).into_any())
@@ -96,6 +121,7 @@ async fn handle_multipart(
     files: &mut HashMap<String, Vec<u8>>,
     form_data: &mut HashMap<String, String>,
     body: &mut Vec<u8>,
+    multipart_parts: &mut Vec<MultipartPart>,
 ) -> Result<(), Error> {
     // Iterate over multipart stream
 
@@ -115,6 +141,14 @@ async fn handle_multipart(
         let file_name = content_disposition
             .and_then(|value| value.get_filename())
             .map(|s| s.to_string());
+        let content_type = field.content_type().map(|value| value.to_string());
+
+        multipart_parts.push(MultipartPart {
+            name: field_name.to_string(),
+            filename: file_name.clone(),
+            content_type,
+            content: data.clone(),
+        });
 
         body.extend_from_slice(&data);
 
@@ -137,6 +171,7 @@ impl Request {
         let mut query_params: QueryParams = QueryParams::new();
         let mut form_data: HashMap<String, String> = HashMap::new();
         let mut files = HashMap::new();
+        let mut multipart_parts = Vec::new();
 
         if !req.query_string().is_empty() {
             let split = req.query_string().split('&');
@@ -160,7 +195,14 @@ impl Request {
             let multipart = Multipart::new(req.headers(), payload);
             let mut body_local: Vec<u8> = Vec::new();
 
-            handle_multipart(multipart, &mut files, &mut form_data, &mut body_local).await?;
+            handle_multipart(
+                multipart,
+                &mut files,
+                &mut form_data,
+                &mut body_local,
+                &mut multipart_parts,
+            )
+            .await?;
 
             body_local
         } else {
@@ -198,6 +240,7 @@ impl Request {
             identity: None,
             form_data: Some(form_data),
             files: Some(files),
+            multipart_parts: Some(multipart_parts),
             session: None,
         })
     }
@@ -227,15 +270,18 @@ pub struct PyRequest {
     #[pyo3(get, set)]
     pub files: Py<PyDict>,
     #[pyo3(get, set)]
+    pub multipart_parts: Py<PyList>,
+    #[pyo3(get, set)]
     pub session: Option<Py<PyAny>>,
 }
 
 #[pymethods]
 impl PyRequest {
     #[new]
-    #[pyo3(signature = (query_params, headers, path_params, body, method, url, form_data, files, identity, ip_addr, session=None))]
+    #[pyo3(signature = (query_params, headers, path_params, body, method, url, form_data, files, identity, ip_addr, session=None, multipart_parts=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        py: Python<'_>,
         query_params: QueryParams,
         headers: Py<Headers>,
         path_params: Py<PyDict>,
@@ -247,6 +293,7 @@ impl PyRequest {
         identity: Option<Identity>,
         ip_addr: Option<String>,
         session: Option<Py<PyAny>>,
+        multipart_parts: Option<Py<PyList>>,
     ) -> Self {
         Self {
             query_params,
@@ -258,6 +305,7 @@ impl PyRequest {
             url,
             form_data,
             files,
+            multipart_parts: multipart_parts.unwrap_or_else(|| PyList::empty(py).into()),
             ip_addr,
             session,
         }

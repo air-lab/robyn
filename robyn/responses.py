@@ -1,4 +1,6 @@
 import asyncio
+import concurrent.futures
+import logging
 import mimetypes
 import os
 import threading
@@ -78,12 +80,23 @@ class AsyncGeneratorWrapper:
     Errors raised by the generator are propagated (not swallowed), so a failing
     stream surfaces the real traceback in the server logs rather than silently
     truncating.
+
+    When the response stream is abandoned (client disconnect), the Rust
+    streaming layer calls ``abandon``. That cancels the in-flight ``__anext__``
+    step and schedules ``aclose`` on the owning loop, so the wrapped generator
+    is unwound deterministically instead of outliving the response and holding
+    upstream resources (database sessions, HTTP connections, admission slots).
     """
 
     def __init__(self, async_gen: AsyncGenerator[Union[str, bytes], None]):
         self._async_gen = async_gen
         self._iterator: Optional[AsyncGenerator] = None
         self._exhausted = False
+        self._abandoned = False
+        self._in_flight: Optional["concurrent.futures.Future"] = None
+        self._in_flight_settled: Optional["concurrent.futures.Future"] = None
+        self._in_flight_started = False
+        self._state_lock = threading.Lock()
         self._owns_loop = False
         self._thread: Optional[threading.Thread] = None
         self._finalizer: Optional[weakref.finalize] = None
@@ -130,16 +143,122 @@ class AsyncGeneratorWrapper:
         # Schedule one step on the owning loop and block until it yields a value.
         # run_coroutine_threadsafe is safe to call from the worker thread Robyn
         # drives the stream on, and works whether or not we own the loop.
-        future = asyncio.run_coroutine_threadsafe(self._iterator.__anext__(), self._loop)
+        with self._state_lock:
+            if self._abandoned:
+                raise StopIteration
+
+            settled = concurrent.futures.Future()
+            future = asyncio.run_coroutine_threadsafe(
+                self._next_step(settled),
+                self._loop,
+            )
+            self._in_flight = future
+            self._in_flight_settled = settled
         try:
-            return future.result()
+            result = future.result()
+            if result is None and self._abandoned:
+                raise StopIteration
+            return result
         except StopAsyncIteration:
             self._finish()
             raise StopIteration
         except BaseException:
             # Surface real errors instead of silently ending the stream.
             self._finish()
+            if self._abandoned and future.cancelled():
+                # The response stream was abandoned and the Rust layer cancelled
+                # this step; end the stream quietly instead of logging it.
+                raise StopIteration
             raise
+        finally:
+            with self._state_lock:
+                if self._in_flight is future:
+                    self._in_flight = None
+                    self._in_flight_settled = None
+                    self._in_flight_started = False
+
+    async def _next_step(
+        self,
+        settled: "concurrent.futures.Future",
+    ) -> Optional[Union[str, bytes]]:
+        """Run one async-generator step and signal after its finally unwinds."""
+        with self._state_lock:
+            if self._abandoned:
+                if not settled.done():
+                    settled.set_result(None)
+                return None
+
+            self._in_flight_started = True
+
+        try:
+            return await self._iterator.__anext__()
+        finally:
+            if not settled.done():
+                settled.set_result(None)
+
+    def abandon(self):
+        """Abandon the stream when the client disconnects.
+
+        Called from the Rust streaming layer when the response stream is
+        dropped. Cancels the in-flight ``__anext__`` step (if any) and schedules
+        ``aclose`` on the owning loop. The ``_abandon`` task waits for an
+        independent settlement signal from the owning loop's ``__anext__``
+        finally before closing the generator. Idempotent and safe to call from
+        any thread.
+        """
+        with self._state_lock:
+            if self._abandoned:
+                return
+
+            self._abandoned = True
+            in_flight = self._in_flight
+            settled = self._in_flight_settled
+            started = self._in_flight_started
+            exhausted = self._exhausted
+            if settled is not None and not started and not settled.done():
+                settled.set_result(None)
+
+        if in_flight is not None and not in_flight.done():
+            in_flight.cancel()
+
+        if exhausted:
+            return
+
+        abandon_coro = self._abandon(settled)
+        try:
+            close_future = asyncio.run_coroutine_threadsafe(abandon_coro, self._loop)
+        except RuntimeError:
+            abandon_coro.close()
+            logging.getLogger(__name__).error(
+                "Cannot close an abandoned stream because its event loop is closed"
+            )
+            return
+
+        close_future.add_done_callback(self._report_abandon_failure)
+
+    async def _abandon(
+        self,
+        settled: Optional["concurrent.futures.Future"],
+    ):
+        """Close only after the loop-side async-generator step has settled."""
+        if settled is not None:
+            await asyncio.wrap_future(settled)
+
+        await self._async_gen.aclose()
+
+    @staticmethod
+    def _report_abandon_failure(future: "concurrent.futures.Future") -> None:
+        """Log a generator-close failure instead of dropping its future error."""
+        try:
+            error = future.exception()
+        except concurrent.futures.CancelledError:
+            return
+
+        if error is not None:
+            logging.getLogger(__name__).error(
+                "Failed to close an abandoned response stream",
+                exc_info=(type(error), error, error.__traceback__),
+            )
 
     def _finish(self):
         self._exhausted = True

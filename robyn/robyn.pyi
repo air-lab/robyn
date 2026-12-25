@@ -452,6 +452,8 @@ class Request:
         url (Url): The url of the request. e.g. https://localhost/user
         form_data (dict[str, str]): The form data of the request. e.g. {"name": "John"}
         files (dict[str, bytes]): The files of the request. e.g. {"file": b"file"}
+        multipart_parts (list[dict[str, str | bytes | None]]): Ordered multipart parts with
+            their field name, filename, declared content type, and bytes.
         ip_addr (str | None): The IP Address of the client
         identity (Identity | None): The identity of the client
         session (Any | None): The session for the request (a robyn.session.Session),
@@ -466,6 +468,7 @@ class Request:
     url: Url
     form_data: dict[str, str]
     files: dict[str, bytes]
+    multipart_parts: list[dict[str, str | bytes | None]]
     ip_addr: str | None
     identity: Identity | None
     session: Any | None

@@ -120,44 +120,90 @@ impl Responder for StreamingResponse {
     }
 }
 
+/// State for one Python-driven streaming response.
+///
+/// Dropping the state means the client disconnected or the response was
+/// otherwise abandoned. The in-flight `__next__` call (if any) is still
+/// blocked in a worker thread on the generator's next step, and that call
+/// keeps the generator object alive, so the generator could outlive the
+/// response and keep holding upstream resources. Calling `abandon`
+/// on drop cancels that step and schedules the generator close so the
+/// async generator unwinds promptly.
+/// Plain sync generators do not define the method and the call is a no-op.
+struct PythonStreamState {
+    generator: Py<PyAny>,
+}
+
+impl Drop for PythonStreamState {
+    fn drop(&mut self) {
+        // `Py::clone` requires the GIL, so bind the stored pointer inside the
+        // with_gil block instead of cloning it outside.
+        Python::with_gil(|py| {
+            let generator = self.generator.bind(py);
+            match generator.hasattr("abandon") {
+                Ok(true) => {
+                    if let Err(error) = generator.call_method0("abandon") {
+                        log::error!("Failed to abandon Python streaming response: {}", error);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    log::error!("Failed to inspect Python streaming response: {}", error);
+                }
+            }
+        });
+    }
+}
+
 fn create_python_stream(
     generator: Py<PyAny>,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, actix_web::Error>> + Send>> {
-    Box::pin(futures::stream::unfold(generator, |generator| async move {
-        match tokio::task::spawn_blocking(move || {
-            Python::with_gil(|py| {
-                let gen = generator.bind(py);
+    Box::pin(futures::stream::unfold(
+        PythonStreamState { generator },
+        |state| async move {
+            // Give the worker thread its own GIL-guarded reference to the
+            // generator. The state itself stays owned by the stream so that, if
+            // the client disconnects mid-iteration, dropping the stream runs
+            // `PythonStreamState::drop` and cancels the in-flight step. Cloning
+            // a `Py` pointer outside the GIL would panic, so this runs under it.
+            let worker_ref = Python::with_gil(|py| state.generator.clone_ref(py));
 
-                match gen.call_method0("__next__") {
-                    Ok(value) => {
-                        // Accept both `bytes` (used as-is) and `str` (UTF-8 encoded)
-                        // chunks, so binary streaming works too (#1236).
-                        if let Ok(py_bytes) = value.downcast::<PyBytes>() {
-                            Some((py_bytes.as_bytes().to_vec(), generator))
-                        } else if let Ok(s) = value.extract::<String>() {
-                            Some((s.into_bytes(), generator))
-                        } else {
-                            log::error!(
-                                "StreamingResponse generator yielded a value that is neither str nor bytes; ending stream"
-                            );
+            let next_chunk = tokio::task::spawn_blocking(move || {
+                Python::with_gil(|py| {
+                    let gen = worker_ref.bind(py);
+
+                    match gen.call_method0("__next__") {
+                        Ok(value) => {
+                            // Accept both `bytes` (used as-is) and `str` (UTF-8 encoded)
+                            // chunks, so binary streaming works too (#1236).
+                            if let Ok(py_bytes) = value.downcast::<PyBytes>() {
+                                Some(py_bytes.as_bytes().to_vec())
+                            } else if let Ok(s) = value.extract::<String>() {
+                                Some(s.into_bytes())
+                            } else {
+                                log::error!(
+                                    "StreamingResponse generator yielded a value that is neither str nor bytes; ending stream"
+                                );
+                                None
+                            }
+                        }
+                        Err(e) => {
+                            if !e.is_instance_of::<pyo3::exceptions::PyStopIteration>(py) {
+                                log::error!("Generator error: {}", e);
+                            }
                             None
                         }
                     }
-                    Err(e) => {
-                        if !e.is_instance_of::<pyo3::exceptions::PyStopIteration>(py) {
-                            log::error!("Generator error: {}", e);
-                        }
-                        None
-                    }
-                }
+                })
             })
-        })
-        .await
-        {
-            Ok(Some((bytes_value, generator))) => Some((Ok(Bytes::from(bytes_value)), generator)),
-            _ => None,
-        }
-    }))
+            .await;
+
+            match next_chunk {
+                Ok(Some(bytes_value)) => Some((Ok(Bytes::from(bytes_value)), state)),
+                _ => None,
+            }
+        },
+    ))
 }
 
 /// Default sentinel for the `description`/`body` constructor args.
