@@ -22,6 +22,11 @@ def _register_graceful_shutdown_handler() -> None:
     if sys.platform.startswith("win32"):
         return
 
+    # An application that installed its own SIGTERM handler before start() owns its shutdown;
+    # replacing it would skip the application's cleanup.
+    if signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
+        return
+
     signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
 
 
