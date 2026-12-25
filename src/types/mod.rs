@@ -11,6 +11,7 @@ pub mod function_info;
 pub mod headers;
 pub mod identity;
 pub mod multimap;
+pub mod peer;
 pub mod request;
 pub mod response;
 pub mod stream_sink;

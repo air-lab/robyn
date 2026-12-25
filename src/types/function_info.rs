@@ -33,6 +33,8 @@ impl MiddlewareType {
 pub struct BodyStreamLimits {
     pub max_bytes: usize,
     pub permits: Arc<Semaphore>,
+    /// Whether a raw body without `Content-Length` is refused before it is read.
+    pub length_required: bool,
 }
 
 #[pyclass]
@@ -55,7 +57,8 @@ pub struct FunctionInfo {
 #[pymethods]
 impl FunctionInfo {
     #[new]
-    #[pyo3(signature = (handler, is_async, number_of_params, args, kwargs, body_stream_max_bytes=None, body_stream_max_concurrent=None))]
+    #[pyo3(signature = (handler, is_async, number_of_params, args, kwargs, body_stream_max_bytes=None, body_stream_max_concurrent=None, body_stream_length_required=true))]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         handler: Py<PyAny>,
         is_async: bool,
@@ -64,6 +67,7 @@ impl FunctionInfo {
         kwargs: Py<PyDict>,
         body_stream_max_bytes: Option<usize>,
         body_stream_max_concurrent: Option<usize>,
+        body_stream_length_required: bool,
     ) -> PyResult<Self> {
         let body_stream = match (body_stream_max_bytes, body_stream_max_concurrent) {
             (None, None) => None,
@@ -71,6 +75,7 @@ impl FunctionInfo {
                 Some(BodyStreamLimits {
                     max_bytes,
                     permits: Arc::new(Semaphore::new(max_concurrent)),
+                    length_required: body_stream_length_required,
                 })
             }
             _ => {

@@ -232,7 +232,9 @@ class Router(BaseRouter):
             if pydantic_params:
                 raise ValueError(f"Route '{endpoint}' streams its body, so handler '{handler.__name__}' cannot take a Pydantic body")
 
-        body_stream_limits = (body_stream.max_bytes, body_stream.max_concurrent) if body_stream is not None else (None, None)
+        body_stream_limits = (
+            (body_stream.max_bytes, body_stream.max_concurrent, body_stream.length_required) if body_stream is not None else (None, None, True)
+        )
 
         if pydantic_params and route_type in (HttpMethod.GET, HttpMethod.HEAD):
             _logger.warning(

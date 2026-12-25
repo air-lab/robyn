@@ -152,6 +152,10 @@ class AsyncGeneratorWrapper:
         if not loop.is_closed():
             loop.call_soon_threadsafe(loop.stop)
 
+    def __aiter__(self) -> AsyncGenerator[Union[str, bytes], None]:
+        """The generator itself, for code on its loop that wraps the stream before the server gets it."""
+        return self._async_gen
+
     def stream_into(self, sink: StreamSink) -> None:
         """Start the task that runs the generator into ``sink``, and return at once. Safe from any thread."""
         self._streaming = True

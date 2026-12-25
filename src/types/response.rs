@@ -22,6 +22,7 @@ use crate::types::{check_body_type, check_description_type, get_description_from
 
 use super::cookie::{Cookie, Cookies};
 use super::headers::Headers;
+use super::peer::{PeerSocket, WhileConnected};
 use super::request::SharedPayload;
 use super::stream_sink::{chunk_bytes, StreamSink};
 
@@ -205,7 +206,7 @@ impl StreamingResponse {
 impl Responder for StreamingResponse {
     type Body = BoxBody;
 
-    fn respond_to(self, _req: &HttpRequest) -> HttpResponse<Self::Body> {
+    fn respond_to(self, req: &HttpRequest) -> HttpResponse<Self::Body> {
         let mut response_builder = HttpResponseBuilder::new(
             StatusCode::from_u16(self.status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         );
@@ -232,7 +233,10 @@ impl Responder for StreamingResponse {
             .append_header(("Expires", "0"));
 
         // Create the optimized stream from the Python generator
-        let stream = create_python_stream(self.content_generator);
+        let stream = WhileConnected::new(
+            create_python_stream(self.content_generator),
+            req.conn_data::<PeerSocket>().copied(),
+        );
 
         // Build streaming response with optimized settings
         response_builder.streaming(stream)

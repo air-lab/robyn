@@ -17,10 +17,13 @@ class BodyStreamPolicy:
             it fails the first read; a chunked body fails when it passes it.
         max_concurrent (int): The streams this route reads at once in one process. The first read
             of a stream over the ceiling fails with ``UPLOAD_BUSY``.
+        length_required (bool): Refuse a raw body without ``Content-Length`` before it is read. Without
+            this the size of such a body is known only at its end; one that is cut short fails either way.
     """
 
     max_bytes: int
     max_concurrent: int
+    length_required: bool = True
 
     def __post_init__(self) -> None:
         """Refuse a policy without a real byte cap or ceiling."""

@@ -79,6 +79,7 @@ class FunctionInfo:
         kwargs: dict,
         body_stream_max_bytes: int | None = None,
         body_stream_max_concurrent: int | None = None,
+        body_stream_length_required: bool = True,
     ) -> None: ...
 
 @dataclass

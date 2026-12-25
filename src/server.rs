@@ -11,6 +11,7 @@ use crate::shared_socket::SocketHeld;
 use crate::types::cookie::Cookies;
 use crate::types::function_info::{FunctionInfo, MiddlewareType};
 use crate::types::headers::Headers;
+use crate::types::peer::PeerSocket;
 use crate::types::request::{
     route_path, BodyLimits, BodyShare, PyRequest, Request, SharedPayload,
 };
@@ -400,6 +401,11 @@ impl Server {
                                 response.respond_to(&req_ref)
                             },
                         ))
+                })
+                .on_connect(|connection, data| {
+                    if let Some(socket) = PeerSocket::of(connection) {
+                        data.insert(socket);
+                    }
                 })
                 .keep_alive(KeepAlive::Os)
                 .workers(workers)

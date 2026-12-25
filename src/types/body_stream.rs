@@ -419,7 +419,7 @@ pub fn body_stream(
     let admission = match declared {
         Some(None) => Some(INVALID_LENGTH),
         Some(Some(length)) if length > limits.max_bytes => Some(TOO_LARGE),
-        None if !multipart => Some(LENGTH_REQUIRED),
+        None if !multipart && limits.length_required => Some(LENGTH_REQUIRED),
         _ => None,
     };
     let declared_length = declared.flatten();
