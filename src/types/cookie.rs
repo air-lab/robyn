@@ -1,4 +1,4 @@
-use actix_web::cookie::{Cookie as ActixCookie, SameSite};
+use actix_web::cookie_0_18::{Cookie as ActixCookie, SameSite};
 use log::debug;
 use pyo3::prelude::*;
 use std::collections::HashMap;
@@ -112,7 +112,7 @@ impl Cookie {
     ///
     /// Returns an error if SameSite has an invalid value.
     pub fn to_header_value(&self, name: &str) -> Result<String, CookieError> {
-        let mut builder = ActixCookie::build(name, &self.value);
+        let mut builder = ActixCookie::build((name, &self.value));
 
         if let Some(ref path) = self.path {
             builder = builder.path(path.clone());
@@ -121,7 +121,7 @@ impl Cookie {
             builder = builder.domain(domain.clone());
         }
         if let Some(max_age) = self.max_age {
-            builder = builder.max_age(actix_web::cookie::time::Duration::seconds(max_age));
+            builder = builder.max_age(actix_web::cookie_0_18::time::Duration::seconds(max_age));
         }
         // Note: expires is skipped as max_age is the modern/preferred approach
         // The expires field is kept for API compatibility but not used in serialization
@@ -138,7 +138,7 @@ impl Cookie {
             builder = builder.same_site(parse_same_site(same_site)?);
         }
 
-        Ok(builder.finish().to_string())
+        Ok(builder.build().to_string())
     }
 }
 
