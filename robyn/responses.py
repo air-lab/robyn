@@ -66,6 +66,13 @@ def serve_file(file_path: str, file_name: str | None = None) -> FileResponse:
     )
 
 
+class _StreamEnd:
+    """Marks the end of an async generator as a step result instead of a raised exception."""
+
+
+_STREAM_END = _StreamEnd()
+
+
 class AsyncGeneratorWrapper:
     """Drive an async generator through Robyn's synchronous streaming protocol.
 
@@ -156,6 +163,9 @@ class AsyncGeneratorWrapper:
             self._in_flight_settled = settled
         try:
             result = future.result()
+            if result is _STREAM_END:
+                self._finish()
+                raise StopIteration
             if result is None and self._abandoned:
                 raise StopIteration
             return result
@@ -180,8 +190,13 @@ class AsyncGeneratorWrapper:
     async def _next_step(
         self,
         settled: "concurrent.futures.Future",
-    ) -> Optional[Union[str, bytes]]:
-        """Run one async-generator step and signal after its finally unwinds."""
+    ) -> Optional[Union[str, bytes, _StreamEnd]]:
+        """Run one async-generator step and signal after its finally unwinds.
+
+        The end of the generator is returned as ``_STREAM_END``, not raised: a step that
+        finishes after the response was abandoned has no reader, and a raised
+        ``StopAsyncIteration`` would surface as "Task exception was never retrieved".
+        """
         with self._state_lock:
             if self._abandoned:
                 if not settled.done():
@@ -192,6 +207,8 @@ class AsyncGeneratorWrapper:
 
         try:
             return await self._iterator.__anext__()
+        except StopAsyncIteration:
+            return _STREAM_END
         finally:
             if not settled.done():
                 settled.set_result(None)
