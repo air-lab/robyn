@@ -1,19 +1,30 @@
 use actix_multipart::Multipart;
 use actix_web::{
-    error::{ErrorBadRequest, ErrorInternalServerError, ErrorPayloadTooLarge, PayloadError},
+    error::{
+        ErrorBadRequest, ErrorInternalServerError, ErrorPayloadTooLarge, ErrorRequestTimeout,
+        ErrorServiceUnavailable, PayloadError,
+    },
     http::header,
     web::{self, Bytes, BytesMut},
     Error, HttpRequest,
 };
 use futures_util::StreamExt as _;
+use log::warn;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use pyo3::{exceptions::PyValueError, prelude::*, IntoPyObject};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::Future;
+use std::io::ErrorKind;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::task::{ready, Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Sleep;
 
 use crate::types::{check_body_type, get_body_from_pyobject, Url};
 
@@ -83,6 +94,154 @@ where
     }
 }
 
+/// The start of every body that takes nothing from the shared memory. Ordinary requests (a login, a
+/// chat message) fit in it, so they keep working while large bodies are refused with 503.
+const FREE_BODY_BYTES: usize = 64 * 1024;
+/// What a client must send, or the end of the body, within one client timeout. A plain silence
+/// timeout would let a client hold its memory for hours with one byte at a time.
+const PACE_BYTES: usize = 64 * 1024;
+/// How often the log may say that the shared memory is taken: a flood must not flood the log too.
+const BUSY_WARNING_SECONDS: u64 = 60;
+
+/// The bounds of a buffered body, one value for the whole process: the cap of one body, the memory
+/// all bodies share, and how long a client may stall. Robyn buffers a body before any middleware
+/// runs, so these are the only bounds a client without a session meets.
+#[derive(Clone)]
+pub struct BodyLimits {
+    pub max_bytes: usize,
+    memory: Arc<Semaphore>,
+    client_timeout: Option<Duration>,
+}
+
+impl BodyLimits {
+    pub fn new(max_bytes: usize, memory_bytes: usize, client_timeout: Option<Duration>) -> Self {
+        Self {
+            max_bytes,
+            memory: Arc::new(Semaphore::new(memory_bytes.min(Semaphore::MAX_PERMITS))),
+            client_timeout,
+        }
+    }
+}
+
+/// One request's share of the memory in `BodyLimits`. `index()` holds it until the request has its
+/// answer, because the body lives that long; dropping it returns the share.
+#[derive(Clone, Default)]
+pub struct BodyShare(Rc<RefCell<Option<OwnedSemaphorePermit>>>);
+
+impl BodyShare {
+    /// Take `bytes` more from the shared memory, or `false` when it is spent.
+    fn grow(&self, memory: &Arc<Semaphore>, bytes: usize) -> bool {
+        let Some(more) = u32::try_from(bytes)
+            .ok()
+            .and_then(|bytes| Arc::clone(memory).try_acquire_many_owned(bytes).ok())
+        else {
+            return false;
+        };
+
+        match &mut *self.0.borrow_mut() {
+            Some(held) => held.merge(more),
+            empty => *empty = Some(more),
+        }
+
+        true
+    }
+}
+
+/// A body on its way into memory: capped (`CountedPayload`), charged to its `BodyShare` as the bytes
+/// arrive, and refused when the client falls behind the pace. The declared length is never charged
+/// in advance, or a client could take the memory by announcing a body it does not send.
+struct BufferedPayload<S> {
+    inner: CountedPayload<S>,
+    limits: BodyLimits,
+    share: BodyShare,
+    received: usize,
+    since_deadline: usize,
+    deadline: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> BufferedPayload<S> {
+    fn new(inner: S, limits: &BodyLimits, share: &BodyShare) -> Self {
+        Self {
+            inner: CountedPayload::new(inner, limits.max_bytes),
+            limits: limits.clone(),
+            share: share.clone(),
+            received: 0,
+            since_deadline: 0,
+            deadline: None,
+        }
+    }
+}
+
+impl<S> futures_util::Stream for BufferedPayload<S>
+where
+    S: futures_util::Stream<Item = Result<Bytes, PayloadError>> + Unpin,
+{
+    type Item = Result<Bytes, PayloadError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                let charged = self.received.max(FREE_BODY_BYTES);
+
+                self.received += chunk.len();
+
+                let charge = self.received.saturating_sub(charged);
+
+                if charge > 0 && !self.share.grow(&self.limits.memory, charge) {
+                    warn_memory_taken();
+
+                    return Poll::Ready(Some(Err(PayloadError::Io(ErrorKind::ResourceBusy.into()))));
+                }
+
+                self.since_deadline += chunk.len();
+
+                if self.since_deadline >= PACE_BYTES {
+                    self.since_deadline = 0;
+                    self.deadline = None;
+                }
+
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Pending => {
+                let Some(timeout) = self.limits.client_timeout else {
+                    return Poll::Pending;
+                };
+
+                let deadline = self
+                    .deadline
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+
+                ready!(deadline.as_mut().poll(cx));
+
+                Poll::Ready(Some(Err(PayloadError::Io(ErrorKind::TimedOut.into()))))
+            }
+            other => other,
+        }
+    }
+}
+
+/// Tell the operator that bodies are being refused, at most once per `BUSY_WARNING_SECONDS`.
+fn warn_memory_taken() {
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+    static NEXT_WARNING: AtomicU64 = AtomicU64::new(0);
+
+    let now = STARTED.get_or_init(Instant::now).elapsed().as_secs();
+    let next = NEXT_WARNING.load(Ordering::Relaxed);
+
+    if now >= next
+        && NEXT_WARNING
+            .compare_exchange(
+                next,
+                now + BUSY_WARNING_SECONDS,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        warn!("Refusing large request bodies with 503: the memory for buffered bodies is taken");
+    }
+}
+
 /// The path a route is matched against: the request path without one trailing slash.
 pub fn route_path(req: &HttpRequest) -> &str {
     let path = req.path();
@@ -116,10 +275,17 @@ fn validate_declared_length(req: &HttpRequest, limit: usize) -> Result<(), Error
     Ok(())
 }
 
-/// A body over its cap is the client's 413; any other broken stream is the client's 400, never a panic.
+/// A body over its cap is a 413, one that stalls a 408, one the shared memory has no room for a 503;
+/// any other broken stream is the client's 400, never a panic.
 fn map_payload_error(error: PayloadError) -> Error {
     match error {
         PayloadError::Overflow => ErrorPayloadTooLarge("Request body exceeds the configured limit"),
+        PayloadError::Io(error) if error.kind() == ErrorKind::TimedOut => {
+            ErrorRequestTimeout("Request body arrives too slowly")
+        }
+        PayloadError::Io(error) if error.kind() == ErrorKind::ResourceBusy => {
+            ErrorServiceUnavailable("No memory left for request bodies")
+        }
         _ => ErrorBadRequest("Invalid request body"),
     }
 }
@@ -286,15 +452,16 @@ async fn handle_multipart(
 }
 
 impl Request {
-    /// Build the Python-facing request. Every buffered body is read through a `CountedPayload`, so
-    /// no request holds more than its cap in memory: `max_payload_size` (`ROBYN_MAX_PAYLOAD_SIZE`).
-    /// Over the cap the read stops with 413; a broken stream answers 400. A route with stream
-    /// limits reads no body here: the request carries a `BodyStream`, and the returned pump feeds it.
+    /// Build the Python-facing request. Every buffered body is read through a `BufferedPayload`, so
+    /// it stays within `body_limits`, and the memory it takes is charged to `share`. A route with
+    /// stream limits reads no body here: the request carries a `BodyStream`, and the returned pump
+    /// feeds it.
     pub async fn from_actix_request(
         req: &HttpRequest,
         payload: SharedPayload,
         global_headers: &Headers,
-        max_payload_size: usize,
+        body_limits: &BodyLimits,
+        share: &BodyShare,
         stream_limits: Option<&BodyStreamLimits>,
     ) -> Result<(Self, Option<BodyPump>), Error> {
         let mut query_params: QueryParams = QueryParams::new();
@@ -318,7 +485,7 @@ impl Request {
 
         // A streamed body checks its declared length itself, when the handler first reads it.
         if stream_limits.is_none() {
-            validate_declared_length(req, max_payload_size)?;
+            validate_declared_length(req, body_limits.max_bytes)?;
         }
 
         let mut stream = None;
@@ -341,8 +508,8 @@ impl Request {
         {
             let mut body_local: Vec<u8> = Vec::new();
 
-            let counted_payload = CountedPayload::new(payload, max_payload_size);
-            let multipart = Multipart::new(req.headers(), counted_payload);
+            let buffered = BufferedPayload::new(payload, body_limits, share);
+            let multipart = Multipart::new(req.headers(), buffered);
 
             handle_multipart(
                 multipart,
@@ -356,9 +523,9 @@ impl Request {
             body_local
         } else {
             let mut body_local = BytesMut::new();
-            let mut counted_payload = CountedPayload::new(payload, max_payload_size);
+            let mut buffered = BufferedPayload::new(payload, body_limits, share);
 
-            while let Some(chunk) = counted_payload.next().await {
+            while let Some(chunk) = buffered.next().await {
                 body_local.extend_from_slice(&chunk.map_err(map_payload_error)?);
             }
 

@@ -12,7 +12,7 @@ use crate::shared_socket::SocketHeld;
 use crate::types::cookie::Cookies;
 use crate::types::function_info::{FunctionInfo, MiddlewareType};
 use crate::types::headers::Headers;
-use crate::types::request::{route_path, Request, SharedPayload};
+use crate::types::request::{route_path, BodyLimits, BodyShare, Request, SharedPayload};
 use crate::types::response::{RefusedResponse, Response, ResponseType};
 use crate::types::HttpMethod;
 use crate::types::MiddlewareReturn;
@@ -21,6 +21,7 @@ use crate::websockets::start_web_socket;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use std::process::exit;
 use std::{env, thread};
@@ -38,11 +39,25 @@ use pyo3_async_runtimes::TaskLocals;
 
 const MAX_PAYLOAD_SIZE: &str = "ROBYN_MAX_PAYLOAD_SIZE";
 const DEFAULT_MAX_PAYLOAD_SIZE: usize = 1_000_000; // 1Mb
+const MAX_BUFFERED_SIZE: &str = "ROBYN_MAX_BUFFERED_SIZE";
+const DEFAULT_MAX_BUFFERED_SIZE: usize = 128 * 1024 * 1024;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Answer a client-caused body refusal (413 over the cap, 400 for a broken stream) in the Airley
-/// error shape `{"message", "code"}`. Any other parse failure stays a 500.
+/// Read a byte size from the environment; `None` when the variable is not set.
+fn size_from_env(name: &str) -> PyResult<Option<usize>> {
+    let Ok(value) = env::var(name) else {
+        return Ok(None);
+    };
+
+    value.trim().parse::<usize>().map(Some).map_err(|e| {
+        PyValueError::new_err(format!("Failed to parse environment variable {name} - {e}"))
+    })
+}
+
+/// Answer a refused body in the Airley error shape `{"message", "code"}`: 413 over the cap, 408 when
+/// the client stalls, 503 when the memory for bodies is taken, 400 for a broken stream. Any other
+/// parse failure stays a 500.
 fn request_body_error_response(error: &actix_web::Error) -> Option<Response> {
     let (status_code, body): (u16, &[u8]) = match error.as_response_error().status_code() {
         actix_web::http::StatusCode::BAD_REQUEST => (
@@ -53,6 +68,14 @@ fn request_body_error_response(error: &actix_web::Error) -> Option<Response> {
             413,
             br#"{"message":"Request body exceeds the configured limit","code":"PAYLOAD_TOO_LARGE"}"#,
         ),
+        actix_web::http::StatusCode::REQUEST_TIMEOUT => (
+            408,
+            br#"{"message":"Request body arrives too slowly","code":"REQUEST_BODY_TIMEOUT"}"#,
+        ),
+        actix_web::http::StatusCode::SERVICE_UNAVAILABLE => (
+            503,
+            br#"{"message":"The server is reading too many large requests; try again shortly","code":"SERVER_BUSY"}"#,
+        ),
         _ => return None,
     };
 
@@ -60,6 +83,10 @@ fn request_body_error_response(error: &actix_web::Error) -> Option<Response> {
     let mut headers = Headers::new(None);
     headers.set("content-type".to_string(), "application/json".to_string());
     headers.set("connection".to_string(), "close".to_string());
+
+    if status_code == 503 {
+        headers.set("retry-after".to_string(), "5".to_string());
+    }
 
     Some(Response {
         status_code,
@@ -142,6 +169,7 @@ impl Server {
         _py: Python,
         socket: PyRef<SocketHeld>,
         workers: usize,
+        client_timeout: u64,
     ) -> PyResult<()> {
         pyo3_log::init();
 
@@ -179,15 +207,24 @@ impl Server {
             })
         });
 
-        let max_payload_size = env::var(MAX_PAYLOAD_SIZE)
-            .unwrap_or(DEFAULT_MAX_PAYLOAD_SIZE.to_string())
-            .trim()
-            .parse::<usize>()
-            .map_err(|e| {
-                PyValueError::new_err(format!(
-                    "Failed to parse environment variable {MAX_PAYLOAD_SIZE} - {e}"
-                ))
-            })?;
+        let max_payload_size = size_from_env(MAX_PAYLOAD_SIZE)?.unwrap_or(DEFAULT_MAX_PAYLOAD_SIZE);
+        let max_buffered_size = size_from_env(MAX_BUFFERED_SIZE)?
+            .unwrap_or(DEFAULT_MAX_BUFFERED_SIZE.max(max_payload_size));
+
+        // Less than one largest body would refuse a valid request for ever, with an answer that says "try again".
+        if max_buffered_size < max_payload_size {
+            return Err(PyValueError::new_err(format!(
+                "{MAX_BUFFERED_SIZE} must be at least {MAX_PAYLOAD_SIZE}"
+            )));
+        }
+
+        // Zero turns the timeout off, as it does in actix.
+        let client_timeout = Duration::from_secs(client_timeout);
+        let body_limits = BodyLimits::new(
+            max_payload_size,
+            max_buffered_size,
+            (!client_timeout.is_zero()).then_some(client_timeout),
+        );
 
         thread::spawn(move || {
             actix_web::rt::System::new().block_on(async move {
@@ -255,7 +292,8 @@ impl Server {
                         .app_data(web::Data::new(Arc::clone(&middleware_router)))
                         .app_data(web::Data::new(Arc::clone(&global_request_headers)))
                         .app_data(web::Data::new(Arc::clone(&global_response_headers)))
-                        .app_data(web::Data::new(excluded_response_headers_paths.clone()));
+                        .app_data(web::Data::new(excluded_response_headers_paths.clone()))
+                        .app_data(web::Data::new(body_limits.clone()));
 
                     let web_socket_map = web_socket_router.get_web_socket_map();
                     for (elem, value) in (web_socket_map.read()).iter() {
@@ -291,6 +329,7 @@ impl Server {
                                   response_headers_exclude_paths: web::Data<
                                 Option<Vec<String>>,
                             >,
+                                  body_limits: web::Data<BodyLimits>,
                                   req: HttpRequest| async move {
                                 // Fast path: const routes bypass request parsing, Python, and middleware
                                 // Only safe when no middlewares are registered (checked dynamically via AtomicBool)
@@ -330,7 +369,7 @@ impl Server {
                                             global_response_headers,
                                             response_headers_exclude_paths,
                                             req,
-                                            max_payload_size,
+                                            &body_limits,
                                         )
                                         .await
                                     },
@@ -342,7 +381,7 @@ impl Server {
                 })
                 .keep_alive(KeepAlive::Os)
                 .workers(workers)
-                .client_request_timeout(std::time::Duration::from_secs(0))
+                .client_request_timeout(client_timeout)
                 .listen(raw_socket.into())
                 .unwrap()
                 .run()
@@ -546,7 +585,7 @@ async fn index(
     global_response_headers: web::Data<Arc<Headers>>,
     excluded_response_headers_paths: web::Data<Option<Vec<String>>>,
     req: HttpRequest,
-    max_payload_size: usize,
+    body_limits: &BodyLimits,
 ) -> ResponseType {
     if !HttpMethod::is_supported(req.method()) {
         return ResponseType::Standard(Response::method_not_allowed(None));
@@ -574,11 +613,13 @@ async fn index(
     // Every answer from the error branch below is given before the body was read to its end, so
     // it keeps the rest of the body and closes the connection in stages (`RefusedResponse`).
     let body = SharedPayload::new(payload);
+    let body_share = BodyShare::default();
     let (mut request, mut body_pump) = match Request::from_actix_request(
         &req,
         body.clone(),
         &global_request_headers,
-        max_payload_size,
+        body_limits,
+        &body_share,
         stream_limits.as_ref(),
     )
     .await

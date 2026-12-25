@@ -989,7 +989,7 @@ class Robyn(BaseRobyn):
         :param host str: represents the host at which the server is listening
         :param port int: represents the port number at which the server is listening
         :param _check_port bool: represents if the port should be checked if it is already in use
-        :param client_timeout int: timeout for client connections in seconds (default: 30)
+        :param client_timeout int: seconds a client may take to send the request head, and seconds in which a buffered body must bring 64 KiB more or its end; 0 waits without limit (default: 30)
         :param keep_alive_timeout int: timeout for keep-alive connections in seconds (default: 20)
         """
 
