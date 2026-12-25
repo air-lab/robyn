@@ -7,7 +7,7 @@ use matchit::Router as MatchItRouter;
 use anyhow::{Context, Result};
 
 use crate::routers::Router;
-use crate::types::function_info::FunctionInfo;
+use crate::types::function_info::{BodyStreamLimits, FunctionInfo};
 use crate::types::HttpMethod;
 
 type RouteMap = RwLock<MatchItRouter<FunctionInfo>>;
@@ -59,6 +59,15 @@ impl Router<(FunctionInfo, HashMap<String, String>), HttpMethod> for HttpRouter 
 }
 
 impl HttpRouter {
+    /// The streamed-body limits of the route `route` resolves to, read before the body is: the
+    /// route decides whether its body streams. Clones no Python object, so it takes no GIL.
+    pub fn get_body_stream(&self, route_method: &HttpMethod, route: &str) -> Option<BodyStreamLimits> {
+        let table = self.routes.get(route_method)?;
+        let table_lock = table.read();
+
+        table_lock.at(route).ok()?.value.body_stream.clone()
+    }
+
     pub fn new() -> Self {
         let mut routes = HashMap::new();
         routes.insert(HttpMethod::GET, RwLock::new(MatchItRouter::new()));

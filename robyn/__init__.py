@@ -13,6 +13,7 @@ import multiprocess as mp  # type: ignore
 from robyn import status_codes
 from robyn.argument_parser import Config
 from robyn.authentication import AuthenticationHandler
+from robyn.body_stream import BodyStreamError, BodyStreamPolicy
 from robyn.dependency_injection import DependencyMap
 from robyn.env_populator import load_vars
 from robyn.events import Events
@@ -23,7 +24,17 @@ from robyn.openapi import OpenAPI, RouteOpenAPIMeta
 from robyn.processpool import run_processes
 from robyn.reloader import compile_rust_files
 from robyn.responses import SSEMessage, SSEResponse, StreamingResponse, html, serve_file, serve_html
-from robyn.robyn import FunctionInfo, Headers, HttpMethod, Request, Response, WebSocketConnector, get_version
+from robyn.robyn import (
+    BodyPart,
+    BodyStream,
+    FunctionInfo,
+    Headers,
+    HttpMethod,
+    Request,
+    Response,
+    WebSocketConnector,
+    get_version,
+)
 from robyn.router import MiddlewareRouter, MiddlewareType, Router, WebSocketRouter
 from robyn.session import Session, SessionManager
 from robyn.testing import TestClient
@@ -182,6 +193,7 @@ class BaseRobyn(ABC):
         responses: dict[int | str, Any] | None = None,
         deprecated: bool = False,
         include_in_schema: bool = True,
+        body_stream: BodyStreamPolicy | None = None,
     ):
         """
         Connect a URI to a handler
@@ -198,6 +210,8 @@ class BaseRobyn(ABC):
         :param responses dict|None: additional documented responses keyed by status code
         :param deprecated bool: marks the operation as deprecated in the openapi spec
         :param include_in_schema bool: when False the route is omitted from the openapi spec
+        :param body_stream BodyStreamPolicy|None: read the body as a stream (``request.body_stream``)
+            under this byte cap and concurrency ceiling, instead of buffering it
         """
         injected_dependencies = self.dependencies.get_dependency_map(self)
 
@@ -252,6 +266,7 @@ class BaseRobyn(ABC):
             exception_handler=self.exception_handler,
             injected_dependencies=injected_dependencies,
             openapi_metadata=openapi_metadata,
+            body_stream=body_stream,
         )
 
         logger.info("Added route %s %s", route_type, normalized_endpoint)
@@ -459,6 +474,7 @@ class BaseRobyn(ABC):
         responses: dict[int | str, Any] | None = None,
         deprecated: bool = False,
         include_in_schema: bool = True,
+        body_stream: BodyStreamPolicy | None = None,
     ):
         """
         The @app.post decorator to add a route with POST method
@@ -482,6 +498,7 @@ class BaseRobyn(ABC):
                 responses=responses,
                 deprecated=deprecated,
                 include_in_schema=include_in_schema,
+                body_stream=body_stream,
             )
 
         return inner
@@ -497,6 +514,7 @@ class BaseRobyn(ABC):
         responses: dict[int | str, Any] | None = None,
         deprecated: bool = False,
         include_in_schema: bool = True,
+        body_stream: BodyStreamPolicy | None = None,
     ):
         """
         The @app.put decorator to add a get route with PUT method
@@ -520,6 +538,7 @@ class BaseRobyn(ABC):
                 responses=responses,
                 deprecated=deprecated,
                 include_in_schema=include_in_schema,
+                body_stream=body_stream,
             )
 
         return inner
@@ -573,6 +592,7 @@ class BaseRobyn(ABC):
         responses: dict[int | str, Any] | None = None,
         deprecated: bool = False,
         include_in_schema: bool = True,
+        body_stream: BodyStreamPolicy | None = None,
     ):
         """
         The @app.patch decorator to add a route with PATCH method
@@ -596,6 +616,7 @@ class BaseRobyn(ABC):
                 responses=responses,
                 deprecated=deprecated,
                 include_in_schema=include_in_schema,
+                body_stream=body_stream,
             )
 
         return inner
@@ -1170,6 +1191,10 @@ def ALLOW_CORS(app: Robyn, origins: list[str] | str, headers: list[str] | str | 
 __all__ = [
     "Robyn",
     "Request",
+    "BodyPart",
+    "BodyStream",
+    "BodyStreamError",
+    "BodyStreamPolicy",
     "Response",
     "status_codes",
     "jsonify",

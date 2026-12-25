@@ -70,6 +70,17 @@ class FunctionInfo:
     args: dict
     kwargs: dict
 
+    def __init__(
+        self,
+        handler: Callable,
+        is_async: bool,
+        number_of_params: int,
+        args: dict,
+        kwargs: dict,
+        body_stream_max_bytes: int | None = None,
+        body_stream_max_concurrent: int | None = None,
+    ) -> None: ...
+
 @dataclass
 class Url:
     """
@@ -438,6 +449,33 @@ class Headers:
         """
         pass
 
+class BodyPart:
+    """The headers of one part of a streamed multipart body; its data follows through ``BodyStream.read()``."""
+
+    name: str
+    filename: str | None
+    content_type: str | None
+
+
+class BodyStream:
+    """The body of a route registered with a ``BodyStreamPolicy``, read chunk by chunk.
+
+    The first ``read()`` or ``next_part()`` takes the route's concurrency slot and starts reading
+    the socket; a handler that answers before it never reads the body. Every failure raises
+    ``robyn.BodyStreamError``.
+    """
+
+    @property
+    def declared_length(self) -> int | None:
+        """The ``Content-Length`` the client declared; ``None`` for a chunked body."""
+
+    async def read(self) -> bytes | None:
+        """The next data of a raw body or of the current part; ``None`` at the end of either."""
+
+    async def next_part(self) -> BodyPart | None:
+        """The next part of a multipart body, skipping the rest of the current one; ``None`` at its end."""
+
+
 @dataclass
 class Request:
     """
@@ -458,6 +496,8 @@ class Request:
         identity (Identity | None): The identity of the client
         session (Any | None): The session for the request (a robyn.session.Session),
             populated when app.configure_sessions(...) is enabled.
+        body_stream (BodyStream | None): The body of a route registered with a
+            ``BodyStreamPolicy``; ``body`` is empty for such a route.
     """
 
     query_params: QueryParams
@@ -472,6 +512,7 @@ class Request:
     identity: Identity | None
     session: Any | None
     multipart_parts: list[dict[str, str | bytes | None]] = ...
+    body_stream: BodyStream | None = ...
 
     def json(self) -> dict | list:
         """

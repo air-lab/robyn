@@ -17,6 +17,7 @@ use shared_socket::SocketHeld;
 // pyO3 module
 use pyo3::prelude::*;
 use types::{
+    body_stream::{PyBodyPart, PyBodyStream},
     cookie::{Cookie, Cookies, CookiesIter},
     function_info::{FunctionInfo, MiddlewareType},
     headers::Headers,
@@ -51,6 +52,8 @@ pub fn robyn(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<FunctionInfo>()?;
     m.add_class::<Identity>()?;
     m.add_class::<PyRequest>()?;
+    m.add_class::<PyBodyStream>()?;
+    m.add_class::<PyBodyPart>()?;
     m.add_class::<PyResponse>()?;
     m.add_class::<PyStreamingResponse>()?;
     m.add_class::<Url>()?;

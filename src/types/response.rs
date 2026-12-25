@@ -211,9 +211,20 @@ impl Responder for StreamingResponse {
 
         apply_hashmap_headers(&mut response_builder, &self.headers);
 
+        // A stream that answers a request whose body stays unread must close after it, like a
+        // standard response (`Response::respond_to`); actix drops a copied Connection header.
+        if self
+            .headers
+            .get("connection".to_string())
+            .is_some_and(|value| value.eq_ignore_ascii_case("close"))
+        {
+            response_builder.force_close();
+        } else {
+            response_builder.append_header(("Connection", "keep-alive"));
+        }
+
         // Optimized headers for SSE streaming
         response_builder
-            .append_header(("Connection", "keep-alive"))
             .append_header(("X-Accel-Buffering", "no")) // Disable nginx buffering
             .append_header(("Cache-Control", "no-cache, no-store, must-revalidate"))
             .append_header(("Pragma", "no-cache"))

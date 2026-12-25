@@ -12,7 +12,7 @@ use crate::shared_socket::SocketHeld;
 use crate::types::cookie::Cookies;
 use crate::types::function_info::{FunctionInfo, MiddlewareType};
 use crate::types::headers::Headers;
-use crate::types::request::{Request, SharedPayload};
+use crate::types::request::{route_path, Request, SharedPayload};
 use crate::types::response::{RefusedResponse, Response, ResponseType};
 use crate::types::HttpMethod;
 use crate::types::MiddlewareReturn;
@@ -69,6 +69,32 @@ fn request_body_error_response(error: &actix_web::Error) -> Option<Response> {
         file_path: None,
         cookies: Cookies::new(),
     })
+}
+
+/// An answer given while a streamed body is still unread must close the connection, or the client
+/// keeps sending into a server that no longer reads: a standard answer closes in stages
+/// (`RefusedResponse`), a streamed answer closes when it ends.
+fn close_unread_body(response: ResponseType, rest: &SharedPayload) -> ResponseType {
+    match response {
+        ResponseType::Standard(mut response) => {
+            response
+                .headers
+                .set("connection".to_string(), "close".to_string());
+
+            ResponseType::Refused(RefusedResponse {
+                response,
+                rest: rest.clone(),
+            })
+        }
+        ResponseType::Streaming(mut response) => {
+            response
+                .headers
+                .set("connection".to_string(), "close".to_string());
+
+            ResponseType::Streaming(response)
+        }
+        refused @ ResponseType::Refused(_) => refused,
+    }
 }
 
 #[derive(Clone)]
@@ -531,14 +557,29 @@ async fn index(
         Err(_) => return ResponseType::Standard(Response::method_not_allowed(None)),
     };
 
+    // The route decides before the body is read whether its body streams (`BodyStreamPolicy`).
+    let stream_limits = router.get_body_stream(&http_method, route_path(&req));
+
+    // A buffered body is complete once the request is built; a streamed one only when its pump
+    // read it to the end. Every answer that leaves it unread closes the connection.
+    let mut body_complete = stream_limits.is_none();
+    let finish = |response: ResponseType, body_complete: bool, body: &SharedPayload| {
+        if body_complete {
+            response
+        } else {
+            close_unread_body(response, body)
+        }
+    };
+
     // Every answer from the error branch below is given before the body was read to its end, so
     // it keeps the rest of the body and closes the connection in stages (`RefusedResponse`).
     let body = SharedPayload::new(payload);
-    let mut request: Request = match Request::from_actix_request(
+    let (mut request, mut body_pump) = match Request::from_actix_request(
         &req,
         body.clone(),
         &global_request_headers,
         max_payload_size,
+        stream_limits.as_ref(),
     )
     .await
     {
@@ -579,6 +620,7 @@ async fn index(
     };
 
     let route = format!("{}{}", req.method(), request.url.path);
+    let mut held_slot = None;
 
     // Allocate a single `contextvars.Context` for the full request lifecycle so
     // that writes made by a `before_request` hook are visible to the route
@@ -594,7 +636,11 @@ async fn index(
         Ok(ctx) => ctx,
         Err(e) => {
             error!("Failed to create request contextvars context: {}", e);
-            return ResponseType::Standard(Response::internal_server_error(None));
+            return finish(
+                ResponseType::Standard(Response::internal_server_error(None)),
+                body_complete,
+                &body,
+            );
         }
     };
     let ctx_ref = Some(&request_context);
@@ -628,7 +674,11 @@ async fn index(
                         "Error executing before middleware for `{}`: {}",
                         request.url.path, msg
                     );
-                    return ResponseType::Standard(Response::internal_server_error(None));
+                    return finish(
+                        ResponseType::Standard(Response::internal_server_error(None)),
+                        body_complete,
+                        &body,
+                    );
                 }
             };
         }
@@ -652,7 +702,30 @@ async fn index(
     } else if let Some((function, route_params)) = router.get_route(&http_method, &request.url.path)
     {
         request.path_params = route_params;
-        match execute_http_function(&request, &function, ctx_ref).await {
+
+        let handler = execute_http_function(&request, &function, ctx_ref);
+        let result = match body_pump.take() {
+            // The pump reads the body in this task while the handler runs, the way actix expects a
+            // body to be consumed. When the handler answers first, the pump is dropped and the
+            // rest of the body stays unread. A finished pump keeps the route's concurrency slot
+            // until the request ends.
+            Some(pump) => {
+                let handler = std::pin::pin!(handler);
+
+                match futures_util::future::select(handler, pump).await {
+                    futures_util::future::Either::Left((result, _unread)) => result,
+                    futures_util::future::Either::Right((outcome, handler)) => {
+                        body_complete = outcome.complete;
+                        held_slot = Some(outcome);
+
+                        handler.await
+                    }
+                }
+            }
+            None => handler.await,
+        };
+
+        match result {
             Ok(r) => r,
             Err(e) => {
                 error!(
@@ -697,7 +770,11 @@ async fn index(
                 {
                     Ok(MiddlewareReturn::Request(_)) => {
                         error!("After middleware returned a request");
-                        return ResponseType::Standard(Response::internal_server_error(None));
+                        return finish(
+                            ResponseType::Standard(Response::internal_server_error(None)),
+                            body_complete,
+                            &body,
+                        );
                     }
                     Ok(MiddlewareReturn::Response(r)) => ResponseType::Standard(r),
                     Err(e) => {
@@ -709,16 +786,22 @@ async fn index(
                             "Error executing after middleware for `{}`: {}",
                             request.url.path, msg
                         );
-                        return ResponseType::Standard(Response::internal_server_error(Some(
-                            &std_response.headers,
-                        )));
+                        return finish(
+                            ResponseType::Standard(Response::internal_server_error(Some(
+                                &std_response.headers,
+                            ))),
+                            body_complete,
+                            &body,
+                        );
                     }
                 };
             }
         }
     }
 
-    response
+    drop(held_slot);
+
+    finish(response, body_complete, &body)
 }
 
 fn get_traceback(error: &PyErr) -> String {

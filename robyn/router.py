@@ -8,6 +8,7 @@ from typing import NamedTuple, is_typeddict
 from robyn import status_codes
 from robyn._param_utils import QueryParamValidationError, parse_route_param_names, resolve_individual_params
 from robyn.authentication import AuthenticationHandler, AuthenticationNotConfiguredError
+from robyn.body_stream import BodyStreamPolicy
 from robyn.dependency_injection import DependencyMap
 from robyn.jsonify import jsonify
 from robyn.openapi import OpenAPI, RouteOpenAPIMeta
@@ -197,6 +198,7 @@ class Router(BaseRouter):
         exception_handler: Callable | None,
         injected_dependencies: dict,
         openapi_metadata: RouteOpenAPIMeta | None = None,
+        body_stream: BodyStreamPolicy | None = None,
     ) -> Callable | CoroutineType:
         # Pre-compute handler signature ONCE at registration time.
         # This avoids calling inspect.signature() on every request.
@@ -221,6 +223,16 @@ class Router(BaseRouter):
         # Detect Pydantic model params once at registration (zero cost if not used)
         pydantic_params = detect_pydantic_params(handler_params)
         check_pydantic_installed_for_handler(handler, pydantic_params)
+
+        # A streamed body is never buffered, so nothing can be parsed from it before the handler.
+        if body_stream is not None:
+            if route_type not in (HttpMethod.POST, HttpMethod.PUT, HttpMethod.PATCH) or is_const:
+                raise ValueError(f"Route '{endpoint}' cannot stream its body: only a non-const POST, PUT or PATCH route can")
+
+            if pydantic_params:
+                raise ValueError(f"Route '{endpoint}' streams its body, so handler '{handler.__name__}' cannot take a Pydantic body")
+
+        body_stream_limits = (body_stream.max_bytes, body_stream.max_concurrent) if body_stream is not None else (None, None)
 
         if pydantic_params and route_type in (HttpMethod.GET, HttpMethod.HEAD):
             _logger.warning(
@@ -409,6 +421,7 @@ class Router(BaseRouter):
                 len(params),
                 params,
                 new_injected_dependencies,
+                *body_stream_limits,
             )
             self.routes.append(Route(route_type, endpoint, function, is_const, auth_required, openapi_name, openapi_tags, openapi_metadata))
             return async_inner_handler
@@ -419,6 +432,7 @@ class Router(BaseRouter):
                 len(params),
                 params,
                 new_injected_dependencies,
+                *body_stream_limits,
             )
             self.routes.append(Route(route_type, endpoint, function, is_const, auth_required, openapi_name, openapi_tags, openapi_metadata))
             return inner_handler

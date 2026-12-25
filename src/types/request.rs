@@ -1,6 +1,6 @@
 use actix_multipart::Multipart;
 use actix_web::{
-    error::{ErrorBadRequest, ErrorPayloadTooLarge, PayloadError},
+    error::{ErrorBadRequest, ErrorInternalServerError, ErrorPayloadTooLarge, PayloadError},
     http::header,
     web::{self, Bytes, BytesMut},
     Error, HttpRequest,
@@ -17,6 +17,8 @@ use std::task::{Context, Poll};
 
 use crate::types::{check_body_type, get_body_from_pyobject, Url};
 
+use super::body_stream::{body_stream, BodyPump, PyBodyStream};
+use super::function_info::BodyStreamLimits;
 use super::{headers::Headers, identity::Identity, multimap::QueryParams};
 
 /// The request body behind a shared handle. The parser reads it through one clone; when the parser
@@ -39,14 +41,14 @@ impl futures_util::Stream for SharedPayload {
     }
 }
 
-struct CountedPayload<S> {
+pub(crate) struct CountedPayload<S> {
     inner: S,
     total: usize,
     limit: usize,
 }
 
 impl<S> CountedPayload<S> {
-    fn new(inner: S, limit: usize) -> Self {
+    pub(crate) fn new(inner: S, limit: usize) -> Self {
         Self {
             inner,
             total: 0,
@@ -78,6 +80,17 @@ where
             }
             other => other,
         }
+    }
+}
+
+/// The path a route is matched against: the request path without one trailing slash.
+pub fn route_path(req: &HttpRequest) -> &str {
+    let path = req.path();
+
+    if path.ends_with('/') && path.len() > 1 {
+        &path[..path.len() - 1]
+    } else {
+        path
     }
 }
 
@@ -150,6 +163,8 @@ pub struct Request {
     // the before_request / handler / after_request phases, so in-handler mutations
     // are visible when the cookie is written back. Set by configure_sessions().
     pub session: Option<Py<PyAny>>,
+    /// The body of a route with a `BodyStreamPolicy`; `body` stays empty for such a route.
+    pub body_stream: Option<Py<PyBodyStream>>,
 }
 
 impl<'py> IntoPyObject<'py> for Request {
@@ -218,6 +233,7 @@ impl<'py> IntoPyObject<'py> for Request {
             files,
             multipart_parts: multipart_parts.into(),
             session: self.session,
+            body_stream: self.body_stream,
         };
         Ok(Py::new(py, request)?.into_bound(py).into_any())
     }
@@ -270,15 +286,17 @@ async fn handle_multipart(
 }
 
 impl Request {
-    /// Build the Python-facing request. Every body is read through a `CountedPayload`, so no
-    /// request holds more than its cap in memory: `max_payload_size` (`ROBYN_MAX_PAYLOAD_SIZE`).
-    /// Over the cap the read stops with 413; a broken stream answers 400.
+    /// Build the Python-facing request. Every buffered body is read through a `CountedPayload`, so
+    /// no request holds more than its cap in memory: `max_payload_size` (`ROBYN_MAX_PAYLOAD_SIZE`).
+    /// Over the cap the read stops with 413; a broken stream answers 400. A route with stream
+    /// limits reads no body here: the request carries a `BodyStream`, and the returned pump feeds it.
     pub async fn from_actix_request(
         req: &HttpRequest,
         payload: SharedPayload,
         global_headers: &Headers,
         max_payload_size: usize,
-    ) -> Result<Self, Error> {
+        stream_limits: Option<&BodyStreamLimits>,
+    ) -> Result<(Self, Option<BodyPump>), Error> {
         let mut query_params: QueryParams = QueryParams::new();
         let mut form_data: HashMap<String, String> = HashMap::new();
         let mut files = HashMap::new();
@@ -298,9 +316,25 @@ impl Request {
         let mut headers = Headers::from_actix_headers(req.headers());
         headers.extend(global_headers);
 
-        validate_declared_length(req, max_payload_size)?;
+        // A streamed body checks its declared length itself, when the handler first reads it.
+        if stream_limits.is_none() {
+            validate_declared_length(req, max_payload_size)?;
+        }
 
-        let body: Vec<u8> = if headers.contains(String::from("content-type"))
+        let mut stream = None;
+        let mut pump = None;
+
+        let body: Vec<u8> = if let Some(limits) = stream_limits {
+            let (body_stream, body_pump) = body_stream(req, payload, limits);
+
+            stream = Some(
+                Python::attach(|py| Py::new(py, body_stream))
+                    .map_err(|error| ErrorInternalServerError(error.to_string()))?,
+            );
+            pump = Some(body_pump);
+
+            Vec::new()
+        } else if headers.contains(String::from("content-type"))
             && headers
                 .get(String::from("content-type"))
                 .is_some_and(|val| val.contains("multipart/form-data"))
@@ -331,35 +365,31 @@ impl Request {
             body_local.freeze().to_vec()
         };
 
-        let route_path = {
-            let mut path = req.path();
-            if path.ends_with("/") && path.len() > 1 {
-                path = &path[..path.len() - 1]
-            }
-            path
-        };
-
         let url = Url::new(
             req.connection_info().scheme(),
             req.connection_info().host(),
-            route_path,
+            route_path(req),
         );
         let ip_addr = req.peer_addr().map(|val| val.ip().to_string());
 
-        Ok(Self {
-            query_params,
-            headers,
-            method: req.method().as_str().to_owned(),
-            path_params: HashMap::new(),
-            body,
-            url,
-            ip_addr,
-            identity: None,
-            form_data: Some(form_data),
-            files: Some(files),
-            multipart_parts: Some(multipart_parts),
-            session: None,
-        })
+        Ok((
+            Self {
+                query_params,
+                headers,
+                method: req.method().as_str().to_owned(),
+                path_params: HashMap::new(),
+                body,
+                url,
+                ip_addr,
+                identity: None,
+                form_data: Some(form_data),
+                files: Some(files),
+                multipart_parts: Some(multipart_parts),
+                session: None,
+                body_stream: stream,
+            },
+            pump,
+        ))
     }
 }
 
@@ -390,12 +420,14 @@ pub struct PyRequest {
     pub multipart_parts: Py<PyList>,
     #[pyo3(get, set)]
     pub session: Option<Py<PyAny>>,
+    #[pyo3(get)]
+    pub body_stream: Option<Py<PyBodyStream>>,
 }
 
 #[pymethods]
 impl PyRequest {
     #[new]
-    #[pyo3(signature = (query_params, headers, path_params, body, method, url, form_data, files, identity, ip_addr, session=None, multipart_parts=None))]
+    #[pyo3(signature = (query_params, headers, path_params, body, method, url, form_data, files, identity, ip_addr, session=None, multipart_parts=None, body_stream=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         py: Python<'_>,
@@ -411,6 +443,7 @@ impl PyRequest {
         ip_addr: Option<String>,
         session: Option<Py<PyAny>>,
         multipart_parts: Option<Py<PyList>>,
+        body_stream: Option<Py<PyBodyStream>>,
     ) -> Self {
         Self {
             query_params,
@@ -425,6 +458,7 @@ impl PyRequest {
             multipart_parts: multipart_parts.unwrap_or_else(|| PyList::empty(py).into()),
             ip_addr,
             session,
+            body_stream,
         }
     }
 
