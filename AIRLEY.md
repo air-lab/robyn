@@ -1,0 +1,118 @@
+# The `airley` branch
+
+Robyn 0.88.0 with the changes [Airley](https://github.com/air-lab) runs its servers on. Every change is one
+commit on top of the release commit `749e571b653361bbd0486e5c97bfadc7f6eb9cd0`; `main` follows
+[sparckles/Robyn](https://github.com/sparckles/Robyn) unchanged. For anything but these changes, read the
+upstream documentation.
+
+## Working on the branch
+
+- Airley pins a commit of this branch by its SHA, so the branch is never force-pushed. A new Robyn release is
+  merged into it, not rebased under it.
+- A change that alters the wheel raises the number in `version = "0.88.0+airley.<n>"` in `pyproject.toml`: one
+  version always names one wheel.
+- `cargo test --lib --locked` and upstream's `unit_tests` and `integration_tests` must pass. The behaviour below
+  is also covered by tests in Airley, against a listener on a real socket.
+- The wheel is bit-reproducible: Maturin's Rust SBOM is off, because it holds a random number and the build
+  time. `SOURCE_DATE_EPOCH` fixes the times inside the archive.
+- A change goes away when a Robyn release has an equivalent.
+
+## actix
+
+Robyn 0.88.0 locks actix-web 4.11.0 and actix-http 3.11.0, which have published advisories: request smuggling
+(CVE-2026-73051 and later ones) and a header timeout that pipelined requests bypass. The branch uses actix-web
+4.25.0, actix-http 3.24.0, actix-multipart 0.8.12 and actix-files 0.7.11.
+
+- actix-web's default features stay off. They would serve HTTP/2 without TLS on every plain port, and pull in
+  body compression and cookie 0.16; h2 0.3 and cookie 0.16 have advisories with no fixed release in their line.
+  Set-Cookie headers are built by cookie 0.18.
+- The `io-uring` cargo feature is gone, because actix removed the feature it switched on.
+- A request without `Host`, with two `Host` or `Content-Type` fields, or with both `Content-Length` and
+  `Transfer-Encoding` answers 400. So does a body the client cut short.
+- pyo3 stays at 0.27.2. Its two advisories concern `nth` on list and tuple iterators and
+  `PyCFunction::new_closure`; Robyn's own source calls neither.
+
+## Request bodies
+
+**Size.** `ROBYN_MAX_PAYLOAD_SIZE` applies to every body, plain and multipart. A declared `Content-Length` over it
+is refused before anything is read. A body over the limit answers 413, a broken one 400, as
+`{"message", "code"}` with `PAYLOAD_TOO_LARGE` or `INVALID_REQUEST_BODY`. These refusals log at debug level.
+
+**Memory.** All buffered bodies of a process share `ROBYN_MAX_BUFFERED_SIZE` bytes, counted as they arrive and
+returned when the request has its answer. Without the variable it is 128 MiB, or one largest body when that is
+more; a smaller value than one largest body stops the start. A body that finds no room answers 503 `SERVER_BUSY`
+with `Retry-After: 5`, and the log says so at most once a minute. The first 64 KiB of every body are free. The
+count is of bytes on the wire: a process holds more while Python copies a body, so give it more memory than that.
+
+**Pace.** A buffered body must bring 64 KiB more, or its end, within every `client_timeout` (30 s by default), or it
+answers 408 `REQUEST_BODY_TIMEOUT`. `app.start(client_timeout=...)` also bounds the request head. `keep_alive_timeout`
+stays unused: closing an idle connection that a proxy is about to reuse would answer some requests with 502.
+
+**Multipart.** `Request.multipart_parts` is an ordered list with the field name, filename, declared content type and
+bytes of every part. `request.files` is keyed by filename and loses repeated fields, order and type. Both show the
+same bytes object.
+
+**A refused body.** The refusal carries `Connection: close`. The server writes the answer, then reads and drops the
+rest of the body until its end, 5 s without data, or 30 s in all, and closes. Closing at once would reset the
+connection and erase the answer before the client reads it (RFC 9112, section 9.6). A `Response` whose headers say
+`Connection: close` closes the connection too.
+
+**Streamed bodies.** A POST, PUT or PATCH route registered with
+`body_stream=BodyStreamPolicy(max_bytes=..., max_concurrent=...)` reads `request.body_stream`: `await read()` for a raw
+body or the current part, `await next_part()` for the next `BodyPart` (`name`, `filename`, `content_type`).
+
+- Nothing is read before the first `read()` or `next_part()`, which also takes one of the route's `max_concurrent`
+  places. The server holds about 1 MiB ahead of the handler; one `read()` returns at most 256 KiB.
+- A failure is a `robyn.BodyStreamError` with `status_code` and `code`: `PAYLOAD_TOO_LARGE` 413, `LENGTH_REQUIRED` 411,
+  `UPLOAD_BUSY` 503, `INVALID_REQUEST_BODY` 400. The application shapes the answer and sets the pace.
+- A raw body needs `Content-Length` unless the policy says `length_required=False`, and fails when it ends short. A
+  multipart body is complete only at its closing boundary.
+- An answer sent while the body is unread closes the connection in stages, as above.
+
+## Hooks and handlers
+
+The request becomes a Python object once, and every hook and the handler get that object; the response does the same
+for the `after_request` hooks. What a phase changes is visible to the later ones. A hook may still return another
+request, or any object with the attributes of one. Sync hooks in a row run under one GIL acquisition. `Headers` holds a
+map of two shards instead of four per CPU core.
+
+A server thread keeps one Python thread state for its whole life. A thread-local of Python code therefore outlives the
+request, as on any Python thread; a context variable does not, because each request runs in its own `contextvars.Context`.
+
+Measured 2026-12-24 with eight hooks, 16 connections, one process, on a 48-core machine:
+
+| Request | Before | After |
+| --- | ---: | ---: |
+| GET, requests/s | 5,100 | 24,900 |
+| GET, CPU per request | 214 us | 53 us |
+| Another request's longest wait during ten 24 MiB bodies | 675 ms | 91 ms |
+
+Tried and left out: mimalloc as the allocator, within 5% of glibc.
+
+## Response streams
+
+One task on the event loop runs an async generator and pushes its chunks into a channel, so a waiting stream costs no
+thread. Before, each held one, and actix gives a worker 512 threads divided by the CPU cores.
+
+- The generator may be 16 chunks ahead of its client, then it waits.
+- All steps share one task and one context, so `asyncio.timeout` and context variables work across a `yield`.
+- A sync generator still blocks a thread while it works.
+- A waiting stream looks at its socket once a second and ends when the client has closed its side, as nginx, Go and Node
+  do. An abandoned stream cancels the task and closes the generator on its own loop. Ordinary requests keep the actix
+  behaviour, so their `after_request` hooks run.
+- `aiter(response.content)` returns the async generator behind a `StreamingResponse`. A wrapper around a stream must stay
+  async: a synchronous one puts the stream back on a thread.
+
+Measured 2026-12-25, one process: 20 streams with 400 events each went from 18,000 to 412,000 events/s, and from 86 to
+5 us of CPU per event. Of 40 streams that wait at once, 20 got their first event before and 40 after.
+
+## WebSocket handshakes
+
+`Robyn.websocket` takes an optional `upgrade_guard` and `subprotocol`. The async guard receives the `Authorization` and
+`DPoP` fields before the upgrade and returns an HTTP status and an opaque identity; only 101 with a valid identity
+upgrades. The handler reads it from `upgrade_identity`. A guarded channel accepts complete text frames up to 256 KiB with
+an inbox of eight messages. A route without a guard is unchanged.
+
+## Signals
+
+`start()` keeps a SIGTERM handler the application installed and sets its own only over the default.
