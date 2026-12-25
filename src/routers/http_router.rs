@@ -1,6 +1,7 @@
 use parking_lot::RwLock;
 use pyo3::{Bound, Python};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use matchit::Router as MatchItRouter;
 
@@ -10,14 +11,15 @@ use crate::routers::Router;
 use crate::types::function_info::{BodyStreamLimits, FunctionInfo};
 use crate::types::HttpMethod;
 
-type RouteMap = RwLock<MatchItRouter<FunctionInfo>>;
+// Shared, not cloned per request: a clone of the Python handles inside takes the GIL.
+type RouteMap = RwLock<MatchItRouter<Arc<FunctionInfo>>>;
 
 /// Contains the thread safe hashmaps of different routes
 pub struct HttpRouter {
     routes: HashMap<HttpMethod, RouteMap>,
 }
 
-impl Router<(FunctionInfo, HashMap<String, String>), HttpMethod> for HttpRouter {
+impl Router<(Arc<FunctionInfo>, HashMap<String, String>), HttpMethod> for HttpRouter {
     fn add_route<'py>(
         &self,
         _py: Python,
@@ -29,7 +31,9 @@ impl Router<(FunctionInfo, HashMap<String, String>), HttpMethod> for HttpRouter 
         let table = self.routes.get(route_type).context("No relevant map")?;
 
         // try removing unwrap here
-        table.write().insert(route.to_string(), function)?;
+        table
+            .write()
+            .insert(route.to_string(), Arc::new(function))?;
 
         Ok(())
     }
@@ -38,7 +42,7 @@ impl Router<(FunctionInfo, HashMap<String, String>), HttpMethod> for HttpRouter 
         &self,
         route_method: &HttpMethod,
         route: &str,
-    ) -> Option<(FunctionInfo, HashMap<String, String>)> {
+    ) -> Option<(Arc<FunctionInfo>, HashMap<String, String>)> {
         let table = self.routes.get(route_method)?;
 
         let table_lock = table.read();
@@ -50,8 +54,7 @@ impl Router<(FunctionInfo, HashMap<String, String>), HttpMethod> for HttpRouter 
                 route_params.insert(key.to_string(), value.to_string());
             }
 
-            let function_info = Python::with_gil(|_| res.value.to_owned());
-            return Some((function_info, route_params));
+            return Some((Arc::clone(res.value), route_params));
         }
 
         None

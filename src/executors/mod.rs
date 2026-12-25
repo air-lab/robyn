@@ -1,13 +1,16 @@
 #[deny(clippy::if_same_then_else)]
 pub mod web_socket_executors;
 
+use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use anyhow::Result;
+use pyo3::exceptions::PyTypeError;
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString};
-use pyo3::{BoundObject, IntoPyObject};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use pyo3_async_runtimes::TaskLocals;
 
 use crate::asyncio::run_in_context_helper;
@@ -16,9 +19,8 @@ use crate::types::headers::Headers;
 use crate::types::response::PyResponse;
 use crate::types::{
     function_info::FunctionInfo,
-    request::Request,
+    request::{PyRequest, Request},
     response::{Response, ResponseType, StreamingResponse},
-    MiddlewareReturn,
 };
 
 /// Cached `orjson.dumps` callable. Resolved once at first use, reused across
@@ -152,101 +154,64 @@ fn extract_response_type_fast(output: &Bound<'_, PyAny>) -> PyResult<ResponseTyp
     }
 }
 
-#[inline]
-fn get_function_output<'a, T>(
-    function: &'a FunctionInfo,
-    py: Python<'a>,
-    function_args: &T,
-) -> Result<pyo3::Bound<'a, pyo3::PyAny>, PyErr>
-where
-    T: Clone + for<'py> IntoPyObject<'py>,
-    for<'py> <T as IntoPyObject<'py>>::Error: std::fmt::Debug,
-{
-    let handler = function.handler.bind(py).downcast()?;
+/// Whether the function asks for injected dependencies, which Robyn passes as keywords.
+fn takes_dependencies(kwargs: &Bound<'_, PyDict>) -> bool {
+    ["global_dependencies", "router_dependencies"]
+        .iter()
+        .any(|name| kwargs.get_item(name).is_ok_and(|value| value.is_some()))
+}
 
-    // 0-param handlers: skip Request→Python conversion entirely
-    if function.number_of_params == 0 {
-        return handler.call0();
-    }
-
+/// Call a hook or a handler with as many of `args` as it takes, inside `context` when there is one.
+/// A function that takes fewer gets the last ones: an `after_request` hook with one parameter
+/// receives the response, not the request.
+fn call_function<'py>(
+    py: Python<'py>,
+    function: &FunctionInfo,
+    context: Option<&Py<PyAny>>,
+    args: &[Bound<'py, PyAny>],
+) -> PyResult<Bound<'py, PyAny>> {
+    let handler = function.handler.bind(py);
     let kwargs = function.kwargs.bind(py);
-    let function_args: Py<PyAny> = function_args
-        .clone()
-        .into_pyobject(py)
-        .map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to convert args: {:?}",
-                e
-            ))
-        })?
-        .into_any()
-        .unbind();
+    let takes = usize::from(function.number_of_params);
 
-    match function.number_of_params {
-        1 => {
-            if pyo3::types::PyDictMethods::get_item(kwargs, "global_dependencies")
-                .is_ok_and(|it| !it.is_none())
-                || pyo3::types::PyDictMethods::get_item(kwargs, "router_dependencies")
-                    .is_ok_and(|it| !it.is_none())
-            {
-                handler.call((), Some(kwargs))
-            } else {
-                handler.call1((function_args,))
-            }
+    let (args, kwargs) = if takes == 0 {
+        (&args[..0], None)
+    } else if takes > args.len() {
+        (args, Some(kwargs))
+    } else if takes_dependencies(kwargs) {
+        // The only parameter of such a function is the dependency itself.
+        (if takes == 1 { &args[..0] } else { args }, Some(kwargs))
+    } else {
+        (&args[args.len() - takes..], None)
+    };
+
+    match context {
+        Some(context) => {
+            let args = std::iter::once(handler).chain(args);
+
+            context
+                .bind(py)
+                .getattr(intern!(py, "run"))?
+                .call(PyTuple::new(py, args.collect::<Vec<_>>())?, kwargs)
         }
-        _ => handler.call((function_args,), Some(kwargs)),
+        None => handler.call(PyTuple::new(py, args)?, kwargs),
     }
 }
 
-/// Invoke a sync handler with its arguments inside `ctx`.
-///
-/// This mirrors [`get_function_output`] but routes the call through
-/// `ctx.run(...)` so that any `contextvars.ContextVar` writes the handler
-/// performs land in the shared per-request context.
-#[inline]
-fn get_function_output_in_context<'a, T>(
-    function: &'a FunctionInfo,
-    py: Python<'a>,
-    ctx: &Bound<'a, PyAny>,
-    function_args: &T,
-) -> Result<pyo3::Bound<'a, pyo3::PyAny>, PyErr>
-where
-    T: Clone + for<'py> IntoPyObject<'py>,
-    for<'py> <T as IntoPyObject<'py>>::Error: std::fmt::Debug,
-{
-    let handler = function.handler.bind(py);
+/// Start an async hook or handler as a task bound to `context`; the future resolves to its result.
+fn start_function(
+    py: Python<'_>,
+    function: &FunctionInfo,
+    context: Option<&Py<PyAny>>,
+    args: &[Bound<'_, PyAny>],
+) -> PyResult<impl Future<Output = PyResult<Py<PyAny>>> + Send> {
+    let coroutine = call_function(py, function, None, args)?;
+    let awaitable = match context {
+        Some(context) => wrap_coro_in_context(py, context.bind(py), coroutine)?,
+        None => coroutine,
+    };
 
-    if function.number_of_params == 0 {
-        return ctx.call_method1("run", (handler,));
-    }
-
-    let kwargs = function.kwargs.bind(py);
-    let function_args: Py<PyAny> = function_args
-        .clone()
-        .into_pyobject(py)
-        .map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to convert args: {:?}",
-                e
-            ))
-        })?
-        .into_any()
-        .unbind();
-
-    match function.number_of_params {
-        1 => {
-            if pyo3::types::PyDictMethods::get_item(kwargs, "global_dependencies")
-                .is_ok_and(|it| !it.is_none())
-                || pyo3::types::PyDictMethods::get_item(kwargs, "router_dependencies")
-                    .is_ok_and(|it| !it.is_none())
-            {
-                ctx.call_method("run", (handler,), Some(kwargs))
-            } else {
-                ctx.call_method1("run", (handler, function_args))
-            }
-        }
-        _ => ctx.call_method("run", (handler, function_args), Some(kwargs)),
-    }
+    pyo3_async_runtimes::tokio::into_future(awaitable)
 }
 
 /// Wrap a user coroutine so that it runs as an `asyncio.Task` bound to `ctx`.
@@ -265,293 +230,144 @@ fn wrap_coro_in_context<'a>(
     run_in_context_helper(py)?.call1((coroutine, ctx))
 }
 
-// Execute the middleware function
-// type T can be either Request (before middleware) or Response (after middleware)
-// Return type can either be a Request or a Response, we wrap it inside an enum for easier handling
-#[inline]
-pub async fn execute_middleware_function<T>(
-    input: &T,
-    function: &FunctionInfo,
-    context: Option<&Py<PyAny>>,
-) -> Result<MiddlewareReturn>
-where
-    T: Clone + for<'a, 'py> FromPyObject<'a, 'py> + for<'py> IntoPyObject<'py>,
-    for<'py> <T as IntoPyObject<'py>>::Error: std::fmt::Debug,
-{
-    if function.is_async {
-        let output: Py<PyAny> = Python::with_gil(|py| -> PyResult<_> {
-            let coroutine = get_function_output(function, py, input)?;
-            let awaitable = match context {
-                Some(ctx) => wrap_coro_in_context(py, ctx.bind(py), coroutine)?,
-                None => coroutine,
-            };
-            pyo3_async_runtimes::tokio::into_future(awaitable)
-        })?
-        .await?;
+/// One pass over hooks: what each hook is called with, and what its result does to the request.
+pub trait HookPass {
+    fn arguments<'py>(&self, py: Python<'py>) -> Vec<Bound<'py, PyAny>>;
 
-        Python::with_gil(|py| -> Result<MiddlewareReturn> {
-            // Try response extraction first, then request
-            match output.extract::<Response>(py) {
-                Ok(response) => Ok(MiddlewareReturn::Response(response)),
-                Err(_) => match output.extract::<Request>(py) {
-                    Ok(request) => Ok(MiddlewareReturn::Request(request)),
-                    Err(e) => Err(e.into()),
-                },
-            }
-        })
-    } else {
-        Python::with_gil(|py| -> Result<MiddlewareReturn> {
-            let output = match context {
-                Some(ctx) => get_function_output_in_context(function, py, ctx.bind(py), input)?,
-                None => get_function_output(function, py, input)?,
-            };
+    /// Take a hook's result; `Break` skips the hooks after it.
+    fn accept(&mut self, output: &Bound<'_, PyAny>) -> PyResult<ControlFlow<()>>;
+}
 
-            match output.extract::<Response>() {
-                Ok(response) => Ok(MiddlewareReturn::Response(response)),
-                Err(_) => match output.extract::<Request>() {
-                    Ok(request) => Ok(MiddlewareReturn::Request(request)),
-                    Err(e) => Err(e.into()),
-                },
+/// The `before_request` hooks. They share one Python request, so its body is not copied for each
+/// hook; a hook may still return another request, or a response that answers in the handler's place.
+pub struct BeforeRequest {
+    pub request: Py<PyRequest>,
+    pub answer: Option<Response>,
+}
+
+impl HookPass for BeforeRequest {
+    fn arguments<'py>(&self, py: Python<'py>) -> Vec<Bound<'py, PyAny>> {
+        vec![self.request.bind(py).clone().into_any()]
+    }
+
+    fn accept(&mut self, output: &Bound<'_, PyAny>) -> PyResult<ControlFlow<()>> {
+        if let Ok(request) = output.cast_exact::<PyRequest>() {
+            if !request.is(&self.request) {
+                self.request = request.clone().unbind();
             }
-        })
+
+            return Ok(ControlFlow::Continue(()));
+        }
+
+        if let Ok(answer) = output.extract::<Response>() {
+            self.answer = Some(answer);
+
+            return Ok(ControlFlow::Break(()));
+        }
+
+        // Any other object with the attributes of a request stands for one.
+        self.request = output.extract::<Request>()?.into_python(output.py())?;
+
+        Ok(ControlFlow::Continue(()))
     }
 }
 
-// Execute the after_request middleware function with both request and response
-// This allows after_request callbacks to access the request object
-#[inline]
-fn get_function_output_with_two_args<'a, T, U>(
-    function: &'a FunctionInfo,
-    py: Python<'a>,
-    first_arg: &T,
-    second_arg: &U,
-) -> Result<pyo3::Bound<'a, pyo3::PyAny>, PyErr>
-where
-    T: Clone + for<'py> IntoPyObject<'py>,
-    U: Clone + for<'py> IntoPyObject<'py>,
-    for<'py> <T as IntoPyObject<'py>>::Error: std::fmt::Debug,
-    for<'py> <U as IntoPyObject<'py>>::Error: std::fmt::Debug,
-{
-    let handler = function.handler.bind(py).downcast()?;
+/// The `after_request` hooks. They share one Python response the same way.
+pub struct AfterRequest<'a> {
+    pub request: &'a Py<PyRequest>,
+    pub response: Py<PyAny>,
+}
 
-    if function.number_of_params == 0 {
-        return handler.call0();
+impl HookPass for AfterRequest<'_> {
+    fn arguments<'py>(&self, py: Python<'py>) -> Vec<Bound<'py, PyAny>> {
+        vec![
+            self.request.bind(py).clone().into_any(),
+            self.response.bind(py).clone(),
+        ]
     }
 
-    let kwargs = function.kwargs.bind(py);
-    let first_arg: Py<PyAny> = first_arg
-        .clone()
-        .into_pyobject(py)
-        .map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to convert first arg: {:?}",
-                e
-            ))
-        })?
-        .into_any()
-        .unbind();
-    let second_arg: Py<PyAny> = second_arg
-        .clone()
-        .into_pyobject(py)
-        .map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to convert second arg: {:?}",
-                e
-            ))
-        })?
-        .into_any()
-        .unbind();
+    fn accept(&mut self, output: &Bound<'_, PyAny>) -> PyResult<ControlFlow<()>> {
+        // `Response` is read back only once, after the last hook; here only its kind is checked.
+        if !output.is_exact_instance_of::<PyResponse>() && output.get_type().name()? != "Response" {
+            return Err(PyTypeError::new_err(format!(
+                "An after_request hook must return a Response, got {}",
+                output.get_type().name()?
+            )));
+        }
 
-    match function.number_of_params {
-        1 => {
-            if pyo3::types::PyDictMethods::get_item(kwargs, "global_dependencies")
-                .is_ok_and(|it| !it.is_none())
-                || pyo3::types::PyDictMethods::get_item(kwargs, "router_dependencies")
-                    .is_ok_and(|it| !it.is_none())
-            {
-                handler.call((), Some(kwargs))
-            } else {
-                handler.call1((second_arg,))
-            }
-        }
-        2 => {
-            if pyo3::types::PyDictMethods::get_item(kwargs, "global_dependencies")
-                .is_ok_and(|it| !it.is_none())
-                || pyo3::types::PyDictMethods::get_item(kwargs, "router_dependencies")
-                    .is_ok_and(|it| !it.is_none())
-            {
-                handler.call((first_arg, second_arg), Some(kwargs))
-            } else {
-                handler.call1((first_arg, second_arg))
-            }
-        }
-        _ => handler.call((first_arg, second_arg), Some(kwargs)),
+        self.response = output.clone().unbind();
+
+        Ok(ControlFlow::Continue(()))
     }
 }
 
-/// Two-argument counterpart to [`get_function_output_in_context`] used by
-/// `after_request` hooks, which receive both the request and the response.
-#[inline]
-fn get_function_output_with_two_args_in_context<'a, T, U>(
-    function: &'a FunctionInfo,
-    py: Python<'a>,
-    ctx: &Bound<'a, PyAny>,
-    first_arg: &T,
-    second_arg: &U,
-) -> Result<pyo3::Bound<'a, pyo3::PyAny>, PyErr>
-where
-    T: Clone + for<'py> IntoPyObject<'py>,
-    U: Clone + for<'py> IntoPyObject<'py>,
-    for<'py> <T as IntoPyObject<'py>>::Error: std::fmt::Debug,
-    for<'py> <U as IntoPyObject<'py>>::Error: std::fmt::Debug,
-{
-    let handler = function.handler.bind(py);
+/// Run `hooks` in order. Sync hooks in a row run under one GIL acquisition: every other thread that
+/// wants the interpreter, the event loop first, may take it whenever it is let go.
+pub async fn run_hooks<'a>(
+    hooks: impl Iterator<Item = &'a FunctionInfo>,
+    context: &Py<PyAny>,
+    pass: &mut impl HookPass,
+) -> PyResult<()> {
+    let mut hooks = hooks.peekable();
+    let mut output: Option<Py<PyAny>> = None;
 
-    if function.number_of_params == 0 {
-        return ctx.call_method1("run", (handler,));
+    while output.is_some() || hooks.peek().is_some() {
+        let started = Python::attach(|py| -> PyResult<_> {
+            if let Some(output) = output.take() {
+                if pass.accept(output.bind(py))?.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+
+            for hook in hooks.by_ref() {
+                let args = pass.arguments(py);
+
+                if hook.is_async {
+                    return start_function(py, hook, Some(context), &args)
+                        .map(|task| ControlFlow::Continue(Some(task)));
+                }
+
+                if pass
+                    .accept(&call_function(py, hook, Some(context), &args)?)?
+                    .is_break()
+                {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+
+            Ok(ControlFlow::Continue(None))
+        })?;
+
+        match started {
+            ControlFlow::Continue(Some(task)) => output = Some(task.await?),
+            ControlFlow::Continue(None) | ControlFlow::Break(()) => return Ok(()),
+        }
     }
 
-    let kwargs = function.kwargs.bind(py);
-    let first_arg: Py<PyAny> = first_arg
-        .clone()
-        .into_pyobject(py)
-        .map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to convert first arg: {:?}",
-                e
-            ))
-        })?
-        .into_any()
-        .unbind();
-    let second_arg: Py<PyAny> = second_arg
-        .clone()
-        .into_pyobject(py)
-        .map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to convert second arg: {:?}",
-                e
-            ))
-        })?
-        .into_any()
-        .unbind();
-
-    match function.number_of_params {
-        1 => {
-            if pyo3::types::PyDictMethods::get_item(kwargs, "global_dependencies")
-                .is_ok_and(|it| !it.is_none())
-                || pyo3::types::PyDictMethods::get_item(kwargs, "router_dependencies")
-                    .is_ok_and(|it| !it.is_none())
-            {
-                ctx.call_method("run", (handler,), Some(kwargs))
-            } else {
-                ctx.call_method1("run", (handler, second_arg))
-            }
-        }
-        2 => {
-            if pyo3::types::PyDictMethods::get_item(kwargs, "global_dependencies")
-                .is_ok_and(|it| !it.is_none())
-                || pyo3::types::PyDictMethods::get_item(kwargs, "router_dependencies")
-                    .is_ok_and(|it| !it.is_none())
-            {
-                ctx.call_method("run", (handler, first_arg, second_arg), Some(kwargs))
-            } else {
-                ctx.call_method1("run", (handler, first_arg, second_arg))
-            }
-        }
-        _ => ctx.call_method("run", (handler, first_arg, second_arg), Some(kwargs)),
-    }
+    Ok(())
 }
 
-// Execute the after_request middleware function with both request and response
-#[inline]
-pub async fn execute_after_middleware_function(
-    request: &Request,
-    response: &Response,
-    function: &FunctionInfo,
-    context: Option<&Py<PyAny>>,
-) -> Result<MiddlewareReturn> {
-    if function.is_async {
-        let output: Py<PyAny> = Python::with_gil(|py| -> PyResult<_> {
-            let coroutine = get_function_output_with_two_args(function, py, request, response)?;
-            let awaitable = match context {
-                Some(ctx) => wrap_coro_in_context(py, ctx.bind(py), coroutine)?,
-                None => coroutine,
-            };
-            pyo3_async_runtimes::tokio::into_future(awaitable)
-        })?
-        .await?;
-
-        Python::with_gil(|py| -> Result<MiddlewareReturn> {
-            // Try response extraction first, then request
-            match output.extract::<Response>(py) {
-                Ok(response) => Ok(MiddlewareReturn::Response(response)),
-                Err(_) => match output.extract::<Request>(py) {
-                    Ok(request) => Ok(MiddlewareReturn::Request(request)),
-                    Err(e) => Err(e.into()),
-                },
-            }
-        })
-    } else {
-        Python::with_gil(|py| -> Result<MiddlewareReturn> {
-            let output = match context {
-                Some(ctx) => get_function_output_with_two_args_in_context(
-                    function,
-                    py,
-                    ctx.bind(py),
-                    request,
-                    response,
-                )?,
-                None => get_function_output_with_two_args(function, py, request, response)?,
-            };
-
-            match output.extract::<Response>() {
-                Ok(response) => Ok(MiddlewareReturn::Response(response)),
-                Err(_) => match output.extract::<Request>() {
-                    Ok(request) => Ok(MiddlewareReturn::Request(request)),
-                    Err(e) => Err(e.into()),
-                },
-            }
-        })
-    }
-}
-
-#[inline]
 pub async fn execute_http_function(
-    request: &Request,
+    request: &Py<PyRequest>,
     function: &FunctionInfo,
     context: Option<&Py<PyAny>>,
 ) -> PyResult<ResponseType> {
-    if function.is_async {
-        let output = Python::with_gil(|py| -> PyResult<_> {
-            let coroutine = get_function_output(function, py, request)?;
-            let awaitable = match context {
-                Some(ctx) => wrap_coro_in_context(py, ctx.bind(py), coroutine)?,
-                None => coroutine,
-            };
-            pyo3_async_runtimes::tokio::into_future(awaitable)
-        })?
-        .await?;
+    if !function.is_async {
+        return Python::attach(|py| {
+            let args = [request.bind(py).clone().into_any()];
 
-        Python::with_gil(|py| extract_response_type(output, py))
-    } else {
-        Python::with_gil(|py| {
-            let output = match context {
-                Some(ctx) => get_function_output_in_context(function, py, ctx.bind(py), request)?,
-                None => get_function_output(function, py, request)?,
-            };
-            extract_response_type_bound(output)
-        })
+            extract_response_type_fast(&call_function(py, function, context, &args)?)
+        });
     }
-}
 
-#[inline]
-fn extract_response_type(output: Py<PyAny>, py: Python) -> PyResult<ResponseType> {
-    extract_response_type_fast(output.bind(py))
-}
+    let task = Python::attach(|py| {
+        let args = [request.bind(py).clone().into_any()];
 
-#[inline]
-fn extract_response_type_bound(output: pyo3::Bound<'_, pyo3::PyAny>) -> PyResult<ResponseType> {
-    extract_response_type_fast(&output)
+        start_function(py, function, context, &args)
+    })?;
+    let output = task.await?;
+
+    Python::attach(|py| extract_response_type_fast(output.bind(py)))
 }
 
 pub async fn execute_startup_handler(

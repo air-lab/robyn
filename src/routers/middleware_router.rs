@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Error, Result};
 use matchit::Router as MatchItRouter;
@@ -13,15 +13,18 @@ use crate::types::function_info::{FunctionInfo, MiddlewareType};
 // `auth_required` handler plus a custom `@before_request`), so each route
 // template maps to a *list* of middlewares run in registration order (#1158,
 // #828). matchit stores a single value per template, hence the Vec.
-type RouteMap = RwLock<MatchItRouter<Vec<FunctionInfo>>>;
+//
+// Every list is shared, not cloned per request: a clone of the Python handles inside takes the GIL.
+type Hooks = Arc<Vec<FunctionInfo>>;
+type RouteMap = RwLock<MatchItRouter<Hooks>>;
 
 pub struct MiddlewareRouter {
-    globals: HashMap<MiddlewareType, RwLock<Vec<FunctionInfo>>>,
+    globals: HashMap<MiddlewareType, RwLock<Hooks>>,
     routes: HashMap<MiddlewareType, RouteMap>,
     has_middleware: AtomicBool,
 }
 
-impl Router<(Vec<FunctionInfo>, HashMap<String, String>), MiddlewareType> for MiddlewareRouter {
+impl Router<(Hooks, HashMap<String, String>), MiddlewareType> for MiddlewareRouter {
     fn add_route<'py>(
         &self,
         _py: Python,
@@ -37,9 +40,9 @@ impl Router<(Vec<FunctionInfo>, HashMap<String, String>), MiddlewareType> for Mi
         // registered, otherwise start a new one. Registering the same route
         // template twice used to panic on the matchit insert conflict (#1158).
         if table.at(route).is_ok() {
-            table.at_mut(route).unwrap().value.push(function);
+            Arc::make_mut(table.at_mut(route).unwrap().value).push(function);
         } else {
-            table.insert(route.to_string(), vec![function])?;
+            table.insert(route.to_string(), Arc::new(vec![function]))?;
         }
         self.has_middleware.store(true, Ordering::Release);
 
@@ -50,7 +53,7 @@ impl Router<(Vec<FunctionInfo>, HashMap<String, String>), MiddlewareType> for Mi
         &self,
         route_method: &MiddlewareType,
         route: &str,
-    ) -> Option<(Vec<FunctionInfo>, HashMap<String, String>)> {
+    ) -> Option<(Hooks, HashMap<String, String>)> {
         let table = self.routes.get(route_method)?;
 
         let table_lock = table.read().ok()?;
@@ -60,17 +63,15 @@ impl Router<(Vec<FunctionInfo>, HashMap<String, String>), MiddlewareType> for Mi
             route_params.insert(key.to_string(), value.to_string());
         }
 
-        let functions = Python::with_gil(|_| res.value.to_owned());
-
-        Some((functions, route_params))
+        Some((Arc::clone(res.value), route_params))
     }
 }
 
 impl MiddlewareRouter {
     pub fn new() -> Self {
         let mut globals = HashMap::new();
-        globals.insert(MiddlewareType::BeforeRequest, RwLock::new(vec![]));
-        globals.insert(MiddlewareType::AfterRequest, RwLock::new(vec![]));
+        globals.insert(MiddlewareType::BeforeRequest, RwLock::default());
+        globals.insert(MiddlewareType::AfterRequest, RwLock::default());
         let mut routes = HashMap::new();
         routes.insert(
             MiddlewareType::BeforeRequest,
@@ -92,23 +93,18 @@ impl MiddlewareRouter {
         middleware_type: &MiddlewareType,
         function: FunctionInfo,
     ) -> Result<()> {
-        self.globals
+        let hooks = self
+            .globals
             .get(middleware_type)
-            .context("No relevant map")?
-            .write()
-            .unwrap()
-            .push(function);
+            .context("No relevant map")?;
+
+        Arc::make_mut(&mut hooks.write().unwrap()).push(function);
         self.has_middleware.store(true, Ordering::Release);
         Ok(())
     }
 
-    pub fn get_global_middlewares(&self, middleware_type: &MiddlewareType) -> Vec<FunctionInfo> {
-        self.globals
-            .get(middleware_type)
-            .unwrap()
-            .read()
-            .unwrap()
-            .to_vec()
+    pub fn get_global_middlewares(&self, middleware_type: &MiddlewareType) -> Hooks {
+        Arc::clone(&self.globals.get(middleware_type).unwrap().read().unwrap())
     }
 
     pub fn has_any_middleware(&self) -> bool {

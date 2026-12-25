@@ -5,7 +5,7 @@ use actix_web::{
         ErrorServiceUnavailable, PayloadError,
     },
     http::header,
-    web::{self, Bytes, BytesMut},
+    web::{self, Bytes},
     Error, HttpRequest,
 };
 use futures_util::StreamExt as _;
@@ -323,6 +323,7 @@ pub struct Request {
     pub ip_addr: Option<String>,
     pub identity: Option<Identity>,
     pub form_data: Option<HashMap<String, String>>,
+    /// Set only when the request was read back from Python; a parsed one has its files in the parts.
     pub files: Option<HashMap<String, Vec<u8>>>,
     pub multipart_parts: Option<Vec<MultipartPart>>,
     // A Python session object (robyn.session.Session) shared by reference across
@@ -333,11 +334,10 @@ pub struct Request {
     pub body_stream: Option<Py<PyBodyStream>>,
 }
 
-impl<'py> IntoPyObject<'py> for Request {
-    type Target = PyAny;
-    type Output = Bound<'py, Self::Target>;
-    type Error = PyErr;
-    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+impl Request {
+    /// Build the one Python object that every hook and the handler of the request share. Each buffer
+    /// is freed as soon as Python holds its copy, so a large body is in memory twice for a moment only.
+    pub fn into_python(self, py: Python<'_>) -> PyResult<Py<PyRequest>> {
         let headers: Py<Headers> = self.headers.into_pyobject(py)?.extract()?;
         let path_params = self.path_params.into_pyobject(py)?.extract()?;
 
@@ -349,6 +349,7 @@ impl<'py> IntoPyObject<'py> for Request {
                 Err(_) => PyBytes::new(py, &self.body).into_any(),
             }
         };
+        drop(self.body);
 
         let form_data: Py<PyDict> = match self.form_data {
             Some(data) if !data.is_empty() => {
@@ -362,26 +363,26 @@ impl<'py> IntoPyObject<'py> for Request {
             _ => PyDict::new(py).into(),
         };
 
-        let files: Py<PyDict> = match self.files {
-            Some(data) if !data.is_empty() => {
-                let dict = PyDict::new(py);
-                for (key, value) in data {
-                    let bytes = PyBytes::new(py, &value);
-                    dict.set_item(key, bytes)?;
-                }
-                dict.into()
-            }
-            _ => PyDict::new(py).into(),
-        };
+        let files = PyDict::new(py);
+        for (key, value) in self.files.unwrap_or_default() {
+            files.set_item(key, PyBytes::new(py, &value))?;
+        }
 
         let multipart_parts = PyList::empty(py);
         for part in self.multipart_parts.unwrap_or_default() {
+            let content = PyBytes::new(py, &part.content);
+            drop(part.content);
+
+            // `files` and `multipart_parts` show the same bytes object: a file is held once.
+            if let Some(filename) = &part.filename {
+                files.set_item(filename, &content)?;
+            }
+
             let item = PyDict::new(py);
             item.set_item("name", part.name)?;
             item.set_item("filename", part.filename)?;
             item.set_item("content_type", part.content_type)?;
-
-            item.set_item("content", PyBytes::new(py, &part.content))?;
+            item.set_item("content", content)?;
 
             multipart_parts.append(item)?;
         }
@@ -396,18 +397,18 @@ impl<'py> IntoPyObject<'py> for Request {
             ip_addr: self.ip_addr,
             identity: self.identity,
             form_data,
-            files,
+            files: files.into(),
             multipart_parts: multipart_parts.into(),
             session: self.session,
             body_stream: self.body_stream,
         };
-        Ok(Py::new(py, request)?.into_bound(py).into_any())
+
+        Py::new(py, request)
     }
 }
 
 async fn handle_multipart(
     mut payload: Multipart,
-    files: &mut HashMap<String, Vec<u8>>,
     form_data: &mut HashMap<String, String>,
     body: &mut Vec<u8>,
     multipart_parts: &mut Vec<MultipartPart>,
@@ -432,20 +433,20 @@ async fn handle_multipart(
             .map(|s| s.to_string());
         let content_type = field.content_type().map(|value| value.to_string());
 
-        multipart_parts.push(MultipartPart {
-            name: field_name.to_string(),
-            filename: file_name.clone(),
-            content_type,
-            content: data.clone(),
-        });
-
         body.extend_from_slice(&data);
 
-        if let Some(name) = file_name {
-            files.insert(name, data);
-        } else if let Ok(text) = String::from_utf8(data) {
-            form_data.insert(field_name.to_string(), text);
+        if file_name.is_none() {
+            if let Ok(text) = std::str::from_utf8(&data) {
+                form_data.insert(field_name.to_string(), text.to_string());
+            }
         }
+
+        multipart_parts.push(MultipartPart {
+            name: field_name.to_string(),
+            filename: file_name,
+            content_type,
+            content: data,
+        });
     }
 
     Ok(())
@@ -466,7 +467,6 @@ impl Request {
     ) -> Result<(Self, Option<BodyPump>), Error> {
         let mut query_params: QueryParams = QueryParams::new();
         let mut form_data: HashMap<String, String> = HashMap::new();
-        let mut files = HashMap::new();
         let mut multipart_parts = Vec::new();
 
         if !req.query_string().is_empty() {
@@ -513,7 +513,6 @@ impl Request {
 
             handle_multipart(
                 multipart,
-                &mut files,
                 &mut form_data,
                 &mut body_local,
                 &mut multipart_parts,
@@ -522,14 +521,14 @@ impl Request {
 
             body_local
         } else {
-            let mut body_local = BytesMut::new();
+            let mut body_local = Vec::new();
             let mut buffered = BufferedPayload::new(payload, body_limits, share);
 
             while let Some(chunk) = buffered.next().await {
                 body_local.extend_from_slice(&chunk.map_err(map_payload_error)?);
             }
 
-            body_local.freeze().to_vec()
+            body_local
         };
 
         let url = Url::new(
@@ -550,7 +549,7 @@ impl Request {
                 ip_addr,
                 identity: None,
                 form_data: Some(form_data),
-                files: Some(files),
+                files: None,
                 multipart_parts: Some(multipart_parts),
                 session: None,
                 body_stream: stream,

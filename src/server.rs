@@ -1,6 +1,5 @@
 use crate::executors::{
-    execute_after_middleware_function, execute_http_function, execute_middleware_function,
-    execute_startup_handler,
+    execute_http_function, execute_startup_handler, run_hooks, AfterRequest, BeforeRequest,
 };
 
 use crate::routers::const_router::ConstRouter;
@@ -12,12 +11,14 @@ use crate::shared_socket::SocketHeld;
 use crate::types::cookie::Cookies;
 use crate::types::function_info::{FunctionInfo, MiddlewareType};
 use crate::types::headers::Headers;
-use crate::types::request::{route_path, BodyLimits, BodyShare, Request, SharedPayload};
+use crate::types::request::{
+    route_path, BodyLimits, BodyShare, PyRequest, Request, SharedPayload,
+};
 use crate::types::response::{RefusedResponse, Response, ResponseType};
 use crate::types::HttpMethod;
-use crate::types::MiddlewareReturn;
 use crate::websockets::start_web_socket;
 
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::{Arc, RwLock};
@@ -614,7 +615,7 @@ async fn index(
     // it keeps the rest of the body and closes the connection in stages (`RefusedResponse`).
     let body = SharedPayload::new(payload);
     let body_share = BodyShare::default();
-    let (mut request, mut body_pump) = match Request::from_actix_request(
+    let (request, mut body_pump) = match Request::from_actix_request(
         &req,
         body.clone(),
         &global_request_headers,
@@ -673,10 +674,14 @@ async fn index(
     // (which run via `ctx.run(...)`): without a fresh context, a `ContextVar`
     // written inside a handler would persist in the worker thread's current
     // context and leak into the next request on that thread.
-    let request_context: Py<PyAny> = match Python::with_gil(crate::asyncio::new_context) {
-        Ok(ctx) => ctx,
+    let mut path = request.url.path.clone();
+    let prepared = Python::attach(|py| -> PyResult<_> {
+        Ok((crate::asyncio::new_context(py)?, request.into_python(py)?))
+    });
+    let (request_context, request) = match prepared {
+        Ok(prepared) => prepared,
         Err(e) => {
-            error!("Failed to create request contextvars context: {}", e);
+            error!("Failed to hand the request for `{}` to Python: {}", path, e);
             return finish(
                 ResponseType::Standard(Response::internal_server_error(None)),
                 body_complete,
@@ -684,50 +689,50 @@ async fn index(
             );
         }
     };
-    let ctx_ref = Some(&request_context);
 
     // Before middleware
-    let before_middlewares =
-        middleware_router.get_global_middlewares(&MiddlewareType::BeforeRequest);
+    let global_before = middleware_router.get_global_middlewares(&MiddlewareType::BeforeRequest);
     let route_before = middleware_router.get_route(&MiddlewareType::BeforeRequest, &route);
+    let mut before = BeforeRequest {
+        request,
+        answer: None,
+    };
 
-    let mut early_response: Option<Response> = None;
-    if !before_middlewares.is_empty() || route_before.is_some() {
-        let mut all_before = before_middlewares;
-        if let Some((functions, route_params)) = route_before {
-            all_before.extend(functions);
-            request.path_params = route_params;
-        }
-        for before_middleware in all_before {
-            request = match execute_middleware_function(&request, &before_middleware, ctx_ref).await
-            {
-                Ok(MiddlewareReturn::Request(r)) => r,
-                Ok(MiddlewareReturn::Response(r)) => {
-                    early_response = Some(r);
-                    break;
-                }
-                Err(e) => {
-                    let msg = match e.downcast_ref::<PyErr>() {
-                        Some(py_err) => get_traceback(py_err),
-                        None => format!("{e:?}"),
-                    };
-                    error!(
-                        "Error executing before middleware for `{}`: {}",
-                        request.url.path, msg
-                    );
-                    return finish(
-                        ResponseType::Standard(Response::internal_server_error(None)),
-                        body_complete,
-                        &body,
-                    );
-                }
-            };
-        }
+    if !global_before.is_empty() || route_before.is_some() {
+        let (route_hooks, route_params) = route_before.unzip();
+        let hooks = global_before
+            .iter()
+            .chain(route_hooks.iter().flat_map(|hooks| hooks.iter()));
+        let outcome = async {
+            set_path_params(&before.request, route_params)?;
+            run_hooks(hooks, &request_context, &mut before).await?;
+
+            // A hook may have returned another request, and with it another path.
+            Python::attach(|py| Ok(before.request.try_borrow(py)?.url.path.clone()))
+        };
+
+        path = match outcome.await {
+            Ok(path) => path,
+            Err(e) => {
+                error!(
+                    "Error executing before middleware for `{}`: {}",
+                    path,
+                    get_traceback(&e)
+                );
+                return finish(
+                    ResponseType::Standard(Response::internal_server_error(None)),
+                    body_complete,
+                    &body,
+                );
+            }
+        };
     }
 
-    let mut response = if let Some(r) = early_response {
+    let BeforeRequest { request, answer } = before;
+
+    let mut response = if let Some(r) = answer {
         ResponseType::Standard(r)
-    } else if let Some(cached) = const_router.get_cached_route(&http_method, &request.url.path) {
+    } else if let Some(cached) = const_router.get_cached_route(&http_method, &path) {
         let mut resp = Response {
             status_code: cached.status.as_u16(),
             response_type: "text".to_string(),
@@ -740,11 +745,12 @@ async fn index(
             resp.headers.set(k.clone(), v.clone());
         }
         ResponseType::Standard(resp)
-    } else if let Some((function, route_params)) = router.get_route(&http_method, &request.url.path)
-    {
-        request.path_params = route_params;
+    } else if let Some((function, route_params)) = router.get_route(&http_method, &path) {
+        let handler = async {
+            set_path_params(&request, Some(route_params))?;
 
-        let handler = execute_http_function(&request, &function, ctx_ref);
+            execute_http_function(&request, &function, Some(&request_context)).await
+        };
         let result = match body_pump.take() {
             // The pump reads the body in this task while the handler runs, the way actix expects a
             // body to be consumed. When the handler answers first, the pump is dropped and the
@@ -771,7 +777,7 @@ async fn index(
             Err(e) => {
                 error!(
                     "Error executing route function for `{}`: {}",
-                    request.url.path,
+                    path,
                     get_traceback(&e)
                 );
                 ResponseType::Standard(Response::internal_server_error(None))
@@ -784,65 +790,81 @@ async fn index(
     let is_excluded = excluded_response_headers_paths
         .get_ref()
         .as_ref()
-        .is_some_and(|paths| paths.contains(&request.url.path));
+        .is_some_and(|paths| paths.contains(&path));
 
     if !is_excluded {
         response.headers_mut().set_missing(&global_response_headers);
     }
 
     // After middleware
-    let after_middlewares = middleware_router.get_global_middlewares(&MiddlewareType::AfterRequest);
+    let global_after = middleware_router.get_global_middlewares(&MiddlewareType::AfterRequest);
     let route_after = middleware_router.get_route(&MiddlewareType::AfterRequest, &route);
 
-    if !after_middlewares.is_empty() || route_after.is_some() {
-        let mut all_after = after_middlewares;
-        if let Some((functions, _)) = route_after {
-            all_after.extend(functions);
-        }
-        for after_middleware in all_after {
-            if let ResponseType::Standard(std_response) = response {
-                response = match execute_after_middleware_function(
-                    &request,
-                    &std_response,
-                    &after_middleware,
-                    ctx_ref,
-                )
-                .await
-                {
-                    Ok(MiddlewareReturn::Request(_)) => {
-                        error!("After middleware returned a request");
-                        return finish(
-                            ResponseType::Standard(Response::internal_server_error(None)),
-                            body_complete,
-                            &body,
-                        );
+    if !global_after.is_empty() || route_after.is_some() {
+        // A streamed answer has no body to hand to a hook; it passes as it is.
+        if let ResponseType::Standard(standard) = response {
+            let route_hooks = route_after.map(|(hooks, _)| hooks);
+            let hooks = global_after
+                .iter()
+                .chain(route_hooks.iter().flat_map(|hooks| hooks.iter()));
+            let handed = Python::attach(|py| standard.into_pyobject(py).map(Bound::unbind));
+            let outcome = match handed {
+                Ok(standard) => {
+                    let mut after = AfterRequest {
+                        request: &request,
+                        response: standard,
+                    };
+                    let ran = run_hooks(hooks, &request_context, &mut after).await;
+
+                    // The response as the last good hook left it: the answer, or the headers of the 500.
+                    let last = Python::attach(|py| after.response.extract::<Response>(py));
+
+                    match ran {
+                        Ok(()) => last.map_err(|e| (e, None)),
+                        Err(e) => Err((e, last.ok().map(|response| response.headers))),
                     }
-                    Ok(MiddlewareReturn::Response(r)) => ResponseType::Standard(r),
-                    Err(e) => {
-                        let msg = match e.downcast_ref::<PyErr>() {
-                            Some(py_err) => get_traceback(py_err),
-                            None => format!("{e:?}"),
-                        };
-                        error!(
-                            "Error executing after middleware for `{}`: {}",
-                            request.url.path, msg
-                        );
-                        return finish(
-                            ResponseType::Standard(Response::internal_server_error(Some(
-                                &std_response.headers,
-                            ))),
-                            body_complete,
-                            &body,
-                        );
-                    }
-                };
-            }
+                }
+                Err(e) => Err((e, None)),
+            };
+
+            response = match outcome {
+                Ok(response) => ResponseType::Standard(response),
+                Err((e, headers)) => {
+                    error!(
+                        "Error executing after middleware for `{}`: {}",
+                        path,
+                        get_traceback(&e)
+                    );
+                    return finish(
+                        ResponseType::Standard(Response::internal_server_error(headers.as_ref())),
+                        body_complete,
+                        &body,
+                    );
+                }
+            };
         }
     }
 
     drop(held_slot);
 
     finish(response, body_complete, &body)
+}
+
+/// Give the shared request the parameters of the route it matched; `None` leaves them as they are.
+fn set_path_params(
+    request: &Py<PyRequest>,
+    params: Option<HashMap<String, String>>,
+) -> PyResult<()> {
+    let Some(params) = params else {
+        return Ok(());
+    };
+
+    Python::attach(|py| {
+        let params = params.into_pyobject(py)?.unbind();
+        request.try_borrow_mut(py)?.path_params = params;
+
+        Ok(())
+    })
 }
 
 fn get_traceback(error: &PyErr) -> String {

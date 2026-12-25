@@ -14,12 +14,6 @@ pub mod multimap;
 pub mod request;
 pub mod response;
 
-#[allow(clippy::large_enum_variant)]
-pub enum MiddlewareReturn {
-    Request(request::Request),
-    Response(response::Response),
-}
-
 #[pyclass]
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

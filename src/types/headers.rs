@@ -6,9 +6,19 @@ use pyo3::IntoPyObject;
 
 // Custom Multimap class
 #[pyclass(name = "Headers")]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Headers {
     pub headers: DashMap<String, Vec<String>>,
+}
+
+impl Default for Headers {
+    /// The smallest map DashMap allows. By default it has four shards per CPU core, and every request
+    /// makes, copies and walks several of these maps: on 48 cores that was 256 shards each time.
+    fn default() -> Self {
+        Self {
+            headers: DashMap::with_shard_amount(2),
+        }
+    }
 }
 
 #[pymethods]
@@ -17,7 +27,7 @@ impl Headers {
     pub fn new(default_headers: Option<&Bound<'_, PyDict>>) -> Self {
         match default_headers {
             Some(default_headers) => {
-                let headers = DashMap::new();
+                let headers = Headers::default().headers;
                 for (key, value) in default_headers {
                     let key = key.to_string().to_lowercase();
 
@@ -33,9 +43,7 @@ impl Headers {
                 }
                 Headers { headers }
             }
-            None => Headers {
-                headers: DashMap::new(),
-            },
+            None => Headers::default(),
         }
     }
 
