@@ -113,7 +113,8 @@ impl Router<Response, HttpMethod> for ConstRouter {
                     table.write().insert(route.clone(), cached.clone()).unwrap();
                     fast_table.write().insert(route, cached);
                 }
-                crate::types::response::ResponseType::Streaming(_) => {
+                crate::types::response::ResponseType::Streaming(_)
+                | crate::types::response::ResponseType::Refused(_) => {
                     return Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
                         "Streaming responses are not supported for const routes",
                     )

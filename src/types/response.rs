@@ -1,4 +1,7 @@
-use actix_http::{body::BoxBody, StatusCode};
+use actix_http::{
+    body::{BodySize, BoxBody, MessageBody},
+    StatusCode,
+};
 use actix_web::{web::Bytes, HttpRequest, HttpResponse, HttpResponseBuilder, Responder};
 use futures::Stream;
 use pyo3::{
@@ -7,7 +10,11 @@ use pyo3::{
     types::{PyBytes, PyDict, PyEllipsis},
     Bound, IntoPyObject,
 };
+use std::convert::Infallible;
+use std::future::Future;
 use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio;
 
 use crate::io_helpers::{apply_hashmap_headers, read_file};
@@ -15,6 +22,13 @@ use crate::types::{check_body_type, check_description_type, get_description_from
 
 use super::cookie::{Cookie, Cookies};
 use super::headers::Headers;
+use super::request::SharedPayload;
+
+/// RFC 9112 section 9.6: after a refusal the server keeps reading and dropping the rest of the
+/// body before it closes, so the client can read the answer instead of losing it to a TCP reset.
+/// The bounds are nginx's `lingering_time` and `lingering_timeout` defaults.
+const REFUSED_BODY_LINGER_TOTAL: Duration = Duration::from_secs(30);
+const REFUSED_BODY_LINGER_IDLE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct Response {
@@ -33,10 +47,26 @@ pub struct StreamingResponse {
     pub content_generator: Py<PyAny>,
 }
 
+/// An answer given before the request body was read to its end. It carries `Connection: close`
+/// and the rest of the body, which its response body drops after the answer is written.
+pub struct RefusedResponse {
+    pub response: Response,
+    pub rest: SharedPayload,
+}
+
+impl std::fmt::Debug for RefusedResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefusedResponse")
+            .field("response", &self.response)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub enum ResponseType {
     Standard(Response),
     Streaming(StreamingResponse),
+    Refused(RefusedResponse),
 }
 
 impl ResponseType {
@@ -44,7 +74,73 @@ impl ResponseType {
         match self {
             ResponseType::Standard(response) => &mut response.headers,
             ResponseType::Streaming(streaming_response) => &mut streaming_response.headers,
+            ResponseType::Refused(refused) => &mut refused.response.headers,
         }
+    }
+}
+
+/// The body of a `RefusedResponse`: the answer first, then the staged close. actix writes and
+/// flushes the answer, keeps feeding the request body while this body is pending, and closes the
+/// connection when it ends: at the end of the request body, on a broken one, after
+/// `REFUSED_BODY_LINGER_IDLE` without data, or after `REFUSED_BODY_LINGER_TOTAL` in all.
+struct RefusedBody {
+    answer: Option<Bytes>,
+    size: u64,
+    rest: SharedPayload,
+    total: Pin<Box<tokio::time::Sleep>>,
+    idle: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl MessageBody for RefusedBody {
+    type Error = Infallible;
+
+    fn size(&self) -> BodySize {
+        BodySize::Sized(self.size)
+    }
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Bytes, Self::Error>>> {
+        let this = self.get_mut();
+
+        if let Some(answer) = this.answer.take() {
+            return Poll::Ready(Some(Ok(answer)));
+        }
+
+        loop {
+            if this.total.as_mut().poll(cx).is_ready() || this.idle.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+
+            match Pin::new(&mut this.rest).poll_next(cx) {
+                Poll::Ready(Some(Ok(_))) => {
+                    this.idle
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + REFUSED_BODY_LINGER_IDLE);
+                }
+                Poll::Ready(_) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl Responder for RefusedResponse {
+    type Body = BoxBody;
+
+    fn respond_to(self, req: &HttpRequest) -> HttpResponse<Self::Body> {
+        let RefusedResponse { mut response, rest } = self;
+        let answer = Bytes::from(std::mem::take(&mut response.description));
+        let body = RefusedBody {
+            size: answer.len() as u64,
+            answer: Some(answer),
+            rest,
+            total: Box::pin(tokio::time::sleep(REFUSED_BODY_LINGER_TOTAL)),
+            idle: Box::pin(tokio::time::sleep(REFUSED_BODY_LINGER_IDLE)),
+        };
+
+        response.respond_to(req).set_body(BoxBody::new(body))
     }
 }
 
@@ -55,6 +151,7 @@ impl Responder for ResponseType {
         match self {
             ResponseType::Standard(response) => response.respond_to(req),
             ResponseType::Streaming(streaming_response) => streaming_response.respond_to(req),
+            ResponseType::Refused(refused) => refused.respond_to(req),
         }
     }
 }
@@ -67,6 +164,16 @@ impl Responder for Response {
             StatusCode::from_u16(self.status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         );
         apply_hashmap_headers(&mut response_builder, &self.headers);
+
+        // actix owns the Connection header and drops a copied one; a response that asks to close
+        // must say so through the builder, or the connection stays open.
+        if self
+            .headers
+            .get("connection".to_string())
+            .is_some_and(|value| value.eq_ignore_ascii_case("close"))
+        {
+            response_builder.force_close();
+        }
 
         // Apply cookies as Set-Cookie headers
         for (name, cookie) in &self.cookies.cookies {

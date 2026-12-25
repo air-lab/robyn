@@ -9,13 +9,35 @@ use futures_util::StreamExt as _;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use pyo3::{exceptions::PyValueError, prelude::*, IntoPyObject};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use crate::types::{check_body_type, get_body_from_pyobject, Url};
 
 use super::{headers::Headers, identity::Identity, multimap::QueryParams};
+
+/// The request body behind a shared handle. The parser reads it through one clone; when the parser
+/// refuses the body, `index()` keeps reading the rest through another, so the answer reaches the
+/// client instead of a TCP reset (`RefusedResponse`). Both clones live in the request's own task.
+#[derive(Clone)]
+pub struct SharedPayload(Rc<RefCell<web::Payload>>);
+
+impl SharedPayload {
+    pub fn new(payload: web::Payload) -> Self {
+        Self(Rc::new(RefCell::new(payload)))
+    }
+}
+
+impl futures_util::Stream for SharedPayload {
+    type Item = Result<Bytes, PayloadError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut *self.0.borrow_mut()).poll_next(cx)
+    }
+}
 
 struct CountedPayload<S> {
     inner: S,
@@ -253,7 +275,7 @@ impl Request {
     /// Over the cap the read stops with 413; a broken stream answers 400.
     pub async fn from_actix_request(
         req: &HttpRequest,
-        payload: web::Payload,
+        payload: SharedPayload,
         global_headers: &Headers,
         max_payload_size: usize,
     ) -> Result<Self, Error> {

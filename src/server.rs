@@ -12,8 +12,8 @@ use crate::shared_socket::SocketHeld;
 use crate::types::cookie::Cookies;
 use crate::types::function_info::{FunctionInfo, MiddlewareType};
 use crate::types::headers::Headers;
-use crate::types::request::Request;
-use crate::types::response::{Response, ResponseType};
+use crate::types::request::{Request, SharedPayload};
+use crate::types::response::{RefusedResponse, Response, ResponseType};
 use crate::types::HttpMethod;
 use crate::types::MiddlewareReturn;
 use crate::websockets::start_web_socket;
@@ -56,8 +56,10 @@ fn request_body_error_response(error: &actix_web::Error) -> Option<Response> {
         _ => return None,
     };
 
+    // The rest of a refused body is only dropped (`RefusedResponse`): the connection closes after it.
     let mut headers = Headers::new(None);
     headers.set("content-type".to_string(), "application/json".to_string());
+    headers.set("connection".to_string(), "close".to_string());
 
     Some(Response {
         status_code,
@@ -529,34 +531,52 @@ async fn index(
         Err(_) => return ResponseType::Standard(Response::method_not_allowed(None)),
     };
 
-    let mut request: Request =
-        match Request::from_actix_request(&req, payload, &global_request_headers, max_payload_size)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                // A refused body is the client's error: keep it out of the error log so an
-                // oversized-body flood cannot also flood the log.
-                if let Some(mut response) = request_body_error_response(&e) {
-                    debug!("Refused request body for `{}`: {}", req.path(), e);
+    // Every answer from the error branch below is given before the body was read to its end, so
+    // it keeps the rest of the body and closes the connection in stages (`RefusedResponse`).
+    let body = SharedPayload::new(payload);
+    let mut request: Request = match Request::from_actix_request(
+        &req,
+        body.clone(),
+        &global_request_headers,
+        max_payload_size,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // A refused body is the client's error: keep it out of the error log so an
+            // oversized-body flood cannot also flood the log.
+            if let Some(mut response) = request_body_error_response(&e) {
+                debug!("Refused request body for `{}`: {}", req.path(), e);
 
-                    let is_excluded = excluded_response_headers_paths
-                        .get_ref()
-                        .as_ref()
-                        .is_some_and(|paths| paths.iter().any(|path| path == req.path()));
+                let is_excluded = excluded_response_headers_paths
+                    .get_ref()
+                    .as_ref()
+                    .is_some_and(|paths| paths.iter().any(|path| path == req.path()));
 
-                    if !is_excluded {
-                        response.headers.set_missing(&global_response_headers);
-                    }
-
-                    return ResponseType::Standard(response);
+                if !is_excluded {
+                    response.headers.set_missing(&global_response_headers);
                 }
 
-                error!("Failed to parse request for `{}`: {}", req.path(), e);
-
-                return ResponseType::Standard(Response::internal_server_error(None));
+                return ResponseType::Refused(RefusedResponse {
+                    response,
+                    rest: body,
+                });
             }
-        };
+
+            error!("Failed to parse request for `{}`: {}", req.path(), e);
+
+            let mut response = Response::internal_server_error(None);
+            response
+                .headers
+                .set("connection".to_string(), "close".to_string());
+
+            return ResponseType::Refused(RefusedResponse {
+                response,
+                rest: body,
+            });
+        }
+    };
 
     let route = format!("{}{}", req.method(), request.url.path);
 
