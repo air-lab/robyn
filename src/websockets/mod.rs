@@ -1,39 +1,49 @@
+//! WebSocket routes. One task per connection carries messages between the client and the Python handler.
 pub mod registry;
 mod upgrade;
 
 use crate::executors::web_socket_executors::execute_ws_function;
+use crate::runtime;
 use crate::types::function_info::FunctionInfo;
 use crate::types::multimap::QueryParams;
-use registry::{Close, SendBinary, SendBinaryToAll, SendMessageToAll, SendText};
+use registry::WebSocketRegistry;
 
-use actix::prelude::*;
-use actix::{Actor, AsyncContext, StreamHandler};
+use actix_web::web::Bytes;
 use actix_web::{web, Error, HttpRequest, HttpResponse};
-use actix_web_actors::ws;
-use log::debug;
+use actix_ws::{CloseCode, CloseReason, Message, MessageStream, ProtocolError, Session};
+use bytestring::ByteString;
+use futures_util::{SinkExt, StreamExt};
 use once_cell::sync::OnceCell;
 use parking_lot::RwLock;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::IntoPyObject;
+use pyo3::types::{PyBytes, PyString};
 use pyo3_async_runtimes::TaskLocals;
+use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::runtime;
+/// The largest frame of a guarded route, and how many messages may wait for its handler.
+const GUARDED_FRAME_SIZE: usize = 256 * 1024;
+const GUARDED_INBOX: usize = 8;
 
-use registry::{Register, WebSocketRegistry};
-use std::collections::HashMap;
+/// One message for the handler, UTF-8 text or raw binary bytes.
+enum WsPayload {
+    Text(ByteString),
+    Binary(Bytes),
+}
 
-/// A single WebSocket payload — UTF-8 text or raw binary bytes.
-pub enum WsPayload {
-    Text(String),
-    Binary(Vec<u8>),
+/// The connection's end of a handler's inbox. Dropping it makes `receive()` return None.
+enum InboxSender {
+    Standard(mpsc::UnboundedSender<WsPayload>),
+    Guarded(mpsc::Sender<WsPayload>),
 }
 
 enum Inbox {
-    Standard(mpsc::UnboundedReceiver<Option<WsPayload>>),
-    Guarded(mpsc::Receiver<Option<WsPayload>>),
+    Standard(mpsc::UnboundedReceiver<WsPayload>),
+    Guarded(mpsc::Receiver<WsPayload>),
 }
 
 /// A Rust-backed channel receiver exposed to Python.
@@ -58,209 +68,49 @@ impl WebSocketChannel {
                 Inbox::Standard(queue) => queue.recv().await,
                 Inbox::Guarded(queue) => queue.recv().await,
             };
-            Python::attach(|py| match next {
-                Some(Some(WsPayload::Text(text))) => {
-                    Ok(Some(text.into_pyobject(py)?.into_any().unbind()))
-                }
-                Some(Some(WsPayload::Binary(bytes))) => Ok(Some(
-                    pyo3::types::PyBytes::new(py, &bytes).into_any().unbind(),
-                )),
-                Some(None) | None => Ok(None::<Py<PyAny>>),
-            })
+            Ok(Python::attach(|py| {
+                next.map(|payload| match payload {
+                    WsPayload::Text(text) => PyString::new(py, &text).into_any().unbind(),
+                    WsPayload::Binary(bytes) => PyBytes::new(py, &bytes).into_any().unbind(),
+                })
+            }))
         })
     }
 }
 
-/// Define HTTP actor
+/// What a Python handler holds of its connection: who it is, its inbox, and the clients of its route.
 #[pyclass]
 pub struct WebSocketConnector {
-    pub id: Uuid,
+    id: Uuid,
     #[pyo3(get)]
-    pub upgrade_identity: Option<String>,
-    pub router: HashMap<String, FunctionInfo>,
-    pub task_locals: TaskLocals,
-    pub registry_addr: Addr<WebSocketRegistry>,
-    pub query_params: QueryParams,
-    guarded_sender: Option<mpsc::Sender<Option<WsPayload>>>,
-    /// Sender side of the message channel (stays in the Actix actor).
-    pub message_sender: Option<mpsc::UnboundedSender<Option<WsPayload>>>,
-    /// Receiver side exposed to Python via WebSocketChannel.
-    pub message_channel: Option<Py<WebSocketChannel>>,
+    upgrade_identity: Option<String>,
+    query_params: QueryParams,
+    registry: Arc<WebSocketRegistry>,
+    message_channel: Option<Py<WebSocketChannel>>,
 }
 
-// By default mailbox capacity is 16 messages.
-impl Actor for WebSocketConnector {
-    type Context = ws::WebsocketContext<Self>;
+impl WebSocketConnector {
+    /// Queue a message for one client of this route.
+    fn deliver(&self, recipient_id: &str, message: Message) -> PyResult<()> {
+        let id = Uuid::parse_str(recipient_id).map_err(|e| {
+            PyValueError::new_err(format!("Invalid recipient_id '{}': {}", recipient_id, e))
+        })?;
+        self.registry.send(&id, message);
 
-    fn started(&mut self, ctx: &mut Self::Context) {
-        let addr = ctx.address();
-        self.registry_addr.do_send(Register {
-            id: self.id,
-            addr: addr.clone(),
-        });
-
-        let rx = if self.upgrade_identity.is_some() {
-            let (tx, rx) = mpsc::channel(8);
-            self.guarded_sender = Some(tx);
-            Inbox::Guarded(rx)
-        } else {
-            let (tx, rx) = mpsc::unbounded_channel();
-            self.message_sender = Some(tx);
-            Inbox::Standard(rx)
-        };
-        self.message_channel = Python::attach(|py| {
-            Some(
-                Py::new(
-                    py,
-                    WebSocketChannel {
-                        receiver: Arc::new(tokio::sync::Mutex::new(rx)),
-                    },
-                )
-                .unwrap(),
-            )
-        });
-
-        match self.router.get("connect") {
-            Some(function) => execute_ws_function(function, &self.task_locals, ctx, self),
-            None => log::error!("No 'connect' handler registered for WebSocket"),
-        }
-
-        debug!("Actor is alive");
-    }
-
-    fn stopped(&mut self, ctx: &mut Self::Context) {
-        self.message_sender.take();
-        self.guarded_sender.take();
-
-        match self.router.get("close") {
-            Some(function) => execute_ws_function(function, &self.task_locals, ctx, self),
-            None => log::error!("No 'close' handler registered for WebSocket"),
-        }
-        debug!("Actor is dead");
+        Ok(())
     }
 }
 
-impl Clone for WebSocketConnector {
-    fn clone(&self) -> Self {
-        let task_locals_clone = self.task_locals.clone();
-
-        Self {
-            id: self.id,
-            upgrade_identity: self.upgrade_identity.clone(),
-            router: self.router.clone(),
-            task_locals: task_locals_clone,
-            registry_addr: self.registry_addr.clone(),
-            query_params: self.query_params.clone(),
-            guarded_sender: None,
-            message_sender: self.message_sender.clone(),
-            message_channel: Python::attach(|py| {
-                self.message_channel.as_ref().map(|c| c.clone_ref(py))
-            }),
-        }
-    }
-}
-
-impl Handler<SendText> for WebSocketConnector {
-    type Result = ();
-
-    fn handle(&mut self, msg: SendText, ctx: &mut Self::Context) {
-        if self.id == msg.recipient_id {
-            if self.upgrade_identity.is_some() && msg.message == "Connection closed" {
-                ctx.close(None);
-                ctx.stop();
-                return;
-            }
-            ctx.text(msg.message.clone());
-            if msg.message == "Connection closed" {
-                // Close the WebSocket connection
-                ctx.stop();
-            }
-        }
-    }
-}
-
-impl Handler<SendBinary> for WebSocketConnector {
-    type Result = ();
-
-    fn handle(&mut self, msg: SendBinary, ctx: &mut Self::Context) {
-        if self.id == msg.recipient_id {
-            ctx.binary(msg.data);
-        }
-    }
-}
-
-/// Handler for ws::Message message
-impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WebSocketConnector {
-    fn handle(&mut self, msg: Result<ws::Message, ws::ProtocolError>, ctx: &mut Self::Context) {
-        // The guarded protocol accepts complete text frames only. Never log their contents.
-        if let Some(sender) = &self.guarded_sender {
-            match msg {
-                Ok(ws::Message::Ping(data)) => ctx.pong(&data),
-                Ok(ws::Message::Pong(_)) => (),
-                Ok(ws::Message::Text(text)) => {
-                    if sender
-                        .try_send(Some(WsPayload::Text(text.to_string())))
-                        .is_err()
-                    {
-                        ctx.stop();
-                    }
-                }
-                _ => ctx.stop(),
-            }
-            return;
-        }
-        match msg {
-            Ok(ws::Message::Ping(msg)) => {
-                debug!("Ping message {:?}", msg);
-                ctx.pong(&msg)
-            }
-            Ok(ws::Message::Pong(msg)) => {
-                debug!("Pong message {:?}", msg);
-            }
-            Ok(ws::Message::Text(text)) => {
-                debug!("Text message received {:?}", text);
-                if let Some(ref sender) = self.message_sender {
-                    let _ = sender.send(Some(WsPayload::Text(text.to_string())));
-                }
-            }
-            Ok(ws::Message::Binary(bin)) => {
-                debug!("Binary message received ({} bytes)", bin.len());
-                if let Some(ref sender) = self.message_sender {
-                    // Forward the raw bytes to the Python handler as-is, so
-                    // arbitrary (non-UTF-8) binary frames are delivered intact.
-                    let _ = sender.send(Some(WsPayload::Binary(bin.to_vec())));
-                }
-            }
-            Ok(ws::Message::Close(_close_reason)) => {
-                debug!("Socket was closed");
-                // Drop sender to signal channel closure so receive() returns None.
-                // The close handler is called once from stopped().
-                self.message_sender.take();
-                ctx.stop();
-            }
-            _ => (),
-        }
-    }
+/// The awaitable of a message that is already queued. Awaiting it lets the event loop's other tasks run.
+fn queued(py: Python) -> PyResult<Py<PyAny>> {
+    Ok(runtime::future_into_py(py, async { Ok(()) })?.unbind())
 }
 
 #[pymethods]
 impl WebSocketConnector {
     pub fn sync_send_to(&self, recipient_id: String, message: String) {
-        let recipient_id = match Uuid::parse_str(&recipient_id) {
-            Ok(id) => id,
-            Err(e) => {
-                log::error!("Invalid recipient_id '{}': {}", recipient_id, e);
-                return;
-            }
-        };
-
-        match self.registry_addr.try_send(SendText {
-            message,
-            sender_id: self.id,
-            recipient_id,
-        }) {
-            Ok(_) => log::debug!("Message sent successfully"),
-            Err(e) => log::error!("Failed to send message: {}", e),
+        if let Err(e) = self.deliver(&recipient_id, Message::Text(message.into())) {
+            log::error!("{}", e);
         }
     }
 
@@ -270,75 +120,23 @@ impl WebSocketConnector {
         recipient_id: String,
         message: String,
     ) -> PyResult<Py<PyAny>> {
-        let registry = self.registry_addr.clone();
-        let recipient_id = match Uuid::parse_str(&recipient_id) {
-            Ok(id) => id,
-            Err(e) => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "Invalid recipient_id '{}': {}",
-                    recipient_id, e
-                )));
-            }
-        };
-        let sender_id = self.id;
-
-        let awaitable = runtime::future_into_py(py, async move {
-            match registry.try_send(SendText {
-                message,
-                sender_id,
-                recipient_id,
-            }) {
-                Ok(_) => log::debug!("Message sent successfully"),
-                Err(e) => log::error!("Failed to send message: {}", e),
-            }
-            Ok(())
-        })?;
-
-        Ok(awaitable.into_pyobject(py)?.into_any().into())
+        self.deliver(&recipient_id, Message::Text(message.into()))?;
+        queued(py)
     }
 
     pub fn sync_broadcast(&self, message: String) {
-        let registry = self.registry_addr.clone();
-        match registry.try_send(SendMessageToAll {
-            message,
-            sender_id: self.id,
-        }) {
-            Ok(_) => log::debug!("Broadcast sent successfully"),
-            Err(e) => log::error!("Failed to broadcast message: {}", e),
-        }
+        let text = ByteString::from(message);
+        self.registry.broadcast(|| Message::Text(text.clone()));
     }
 
     pub fn async_broadcast(&self, py: Python, message: String) -> PyResult<Py<PyAny>> {
-        let registry = self.registry_addr.clone();
-        let sender_id = self.id;
-
-        let awaitable = runtime::future_into_py(py, async move {
-            match registry.try_send(SendMessageToAll { message, sender_id }) {
-                Ok(_) => log::debug!("Broadcast sent successfully"),
-                Err(e) => log::error!("Failed to broadcast message: {}", e),
-            }
-            Ok(())
-        })?;
-
-        Ok(awaitable.into_pyobject(py)?.into_any().into())
+        self.sync_broadcast(message);
+        queued(py)
     }
 
     pub fn sync_send_bytes_to(&self, recipient_id: String, data: Vec<u8>) {
-        let recipient_id = match Uuid::parse_str(&recipient_id) {
-            Ok(id) => id,
-            Err(e) => {
-                log::error!("Invalid recipient_id '{}': {}", recipient_id, e);
-                return;
-            }
-        };
-
-        match self.registry_addr.try_send(SendBinary {
-            data,
-            sender_id: self.id,
-            recipient_id,
-        }) {
-            Ok(_) => log::debug!("Binary message sent successfully"),
-            Err(e) => log::error!("Failed to send binary message: {}", e),
+        if let Err(e) = self.deliver(&recipient_id, Message::Binary(data.into())) {
+            log::error!("{}", e);
         }
     }
 
@@ -348,61 +146,32 @@ impl WebSocketConnector {
         recipient_id: String,
         data: Vec<u8>,
     ) -> PyResult<Py<PyAny>> {
-        let registry = self.registry_addr.clone();
-        let recipient_id = match Uuid::parse_str(&recipient_id) {
-            Ok(id) => id,
-            Err(e) => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "Invalid recipient_id '{}': {}",
-                    recipient_id, e
-                )));
-            }
-        };
-        let sender_id = self.id;
-
-        let awaitable = runtime::future_into_py(py, async move {
-            match registry.try_send(SendBinary {
-                data,
-                sender_id,
-                recipient_id,
-            }) {
-                Ok(_) => log::debug!("Binary message sent successfully"),
-                Err(e) => log::error!("Failed to send binary message: {}", e),
-            }
-            Ok(())
-        })?;
-
-        Ok(awaitable.into_pyobject(py)?.into_any().into())
+        self.deliver(&recipient_id, Message::Binary(data.into()))?;
+        queued(py)
     }
 
     pub fn sync_broadcast_bytes(&self, data: Vec<u8>) {
-        let registry = self.registry_addr.clone();
-        match registry.try_send(SendBinaryToAll {
-            data,
-            sender_id: self.id,
-        }) {
-            Ok(_) => log::debug!("Binary broadcast sent successfully"),
-            Err(e) => log::error!("Failed to broadcast binary message: {}", e),
-        }
+        let bytes = Bytes::from(data);
+        self.registry.broadcast(|| Message::Binary(bytes.clone()));
     }
 
     pub fn async_broadcast_bytes(&self, py: Python, data: Vec<u8>) -> PyResult<Py<PyAny>> {
-        let registry = self.registry_addr.clone();
-        let sender_id = self.id;
-
-        let awaitable = runtime::future_into_py(py, async move {
-            match registry.try_send(SendBinaryToAll { data, sender_id }) {
-                Ok(_) => log::debug!("Binary broadcast sent successfully"),
-                Err(e) => log::error!("Failed to broadcast binary message: {}", e),
-            }
-            Ok(())
-        })?;
-
-        Ok(awaitable.into_pyobject(py)?.into_any().into())
+        self.sync_broadcast_bytes(data);
+        queued(py)
     }
 
+    /// Close the connection after the messages that are already queued.
     pub fn close(&self) {
-        self.registry_addr.do_send(Close { id: self.id });
+        let Some(outbox) = self.registry.remove(&self.id) else {
+            return;
+        };
+
+        // Clients of an ordinary route have always been told in words as well.
+        if self.upgrade_identity.is_none() {
+            let _ = outbox.send(Message::Text("Connection closed".into()));
+        }
+
+        let _ = outbox.send(Message::Close(None));
     }
 
     #[getter]
@@ -422,27 +191,153 @@ impl WebSocketConnector {
     }
 }
 
-static REGISTRY_ADDRESSES: OnceCell<RwLock<HashMap<String, Addr<WebSocketRegistry>>>> =
-    OnceCell::new();
+/// One open connection. Its task runs on the worker that accepted the socket.
+struct Connection {
+    id: Uuid,
+    upgrade_identity: Option<String>,
+    query_params: QueryParams,
+    handlers: HashMap<String, FunctionInfo>,
+    task_locals: TaskLocals,
+    registry: Arc<WebSocketRegistry>,
+}
 
-fn get_or_init_registry_for_endpoint(endpoint: String) -> Addr<WebSocketRegistry> {
-    let map_lock = REGISTRY_ADDRESSES.get_or_init(|| RwLock::new(HashMap::new()));
+impl Connection {
+    /// The Python object of this connection. Only the connect handler gets the inbox: messages that nobody can
+    /// read any more are then dropped with it.
+    fn connector(&self, inbox: Option<Inbox>) -> WebSocketConnector {
+        let message_channel = inbox.map(|inbox| {
+            let receiver = Arc::new(tokio::sync::Mutex::new(inbox));
+            Python::attach(|py| Py::new(py, WebSocketChannel { receiver }).unwrap())
+        });
 
-    {
-        let map = map_lock.read();
-        if let Some(registry_addr) = map.get(&endpoint) {
-            return registry_addr.clone();
+        WebSocketConnector {
+            id: self.id,
+            upgrade_identity: self.upgrade_identity.clone(),
+            query_params: self.query_params.clone(),
+            registry: self.registry.clone(),
+            message_channel,
         }
     }
 
-    let new_registry = WebSocketRegistry::new().start();
+    async fn serve(self, session: Session, frames: MessageStream) {
+        let (sender, inbox) = if self.upgrade_identity.is_some() {
+            let (tx, rx) = mpsc::channel(GUARDED_INBOX);
+            (InboxSender::Guarded(tx), Inbox::Guarded(rx))
+        } else {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (InboxSender::Standard(tx), Inbox::Standard(rx))
+        };
+        let (outbox, messages) = mpsc::unbounded_channel();
+        let removed = self.registry.insert(self.id, outbox.clone());
+        actix_web::rt::spawn(write(session.clone(), messages));
 
-    {
-        let mut map = map_lock.write();
-        map.insert(endpoint, new_registry.clone());
+        // A task of its own: the connection must read and write while the handler greets the client.
+        if let Some(function) = self.handlers.get("connect") {
+            let greeting =
+                execute_ws_function(function, &self.task_locals, self.connector(Some(inbox)));
+            let outbox = outbox.clone();
+            actix_web::rt::spawn(async move {
+                if let Some(text) = greeting.await {
+                    let _ = outbox.send(Message::Text(text.into()));
+                }
+            });
+        }
+
+        tokio::select! {
+            // `close()` took the connection out and queued its last messages.
+            _ = removed => (),
+            reason = read(frames, session, sender) => {
+                self.registry.remove(&self.id);
+                let _ = outbox.send(Message::Close(reason));
+            }
+        }
+
+        // The reader is gone, and with it its end of the inbox: a waiting `receive()` returns now. The writer
+        // goes on alone, so a client that takes its last messages slowly does not hold up the close handler.
+        match self.handlers.get("close") {
+            Some(function) => {
+                execute_ws_function(function, &self.task_locals, self.connector(None)).await;
+            }
+            None => log::error!("No 'close' handler registered for WebSocket"),
+        }
+    }
+}
+
+/// Send the queued messages in their order, up to a closing frame or until the client is gone.
+async fn write(mut session: Session, mut messages: mpsc::UnboundedReceiver<Message>) {
+    while let Some(message) = messages.recv().await {
+        let last = matches!(message, Message::Close(_));
+
+        if session.send(message).await.is_err() || last {
+            return;
+        }
+    }
+}
+
+/// Give the client's messages to the handler until the client leaves or breaks the rules of the route.
+/// Returns the reason for the closing frame that answers it.
+async fn read(
+    mut frames: MessageStream,
+    mut session: Session,
+    inbox: InboxSender,
+) -> Option<CloseReason> {
+    while let Some(frame) = frames.next().await {
+        let payload = match frame {
+            Ok(Message::Text(text)) => WsPayload::Text(text),
+            Ok(Message::Binary(bytes)) => WsPayload::Binary(bytes),
+            // Not through the queue: this waits while the client does not read, so its pings cannot pile up here.
+            Ok(Message::Ping(data)) => {
+                if session.pong(&data).await.is_err() {
+                    return None;
+                }
+                continue;
+            }
+            Ok(Message::Pong(_) | Message::Nop) => continue,
+            Ok(Message::Close(reason)) => return reason.map(|reason| reason.code.into()),
+            Ok(Message::Continuation(_)) => match inbox {
+                InboxSender::Guarded(_) => return Some(CloseCode::Unsupported.into()),
+                InboxSender::Standard(_) => continue,
+            },
+            // A broken frame leaves no place to go on from: the bytes after it have no known boundary.
+            Err(error) => return Some(close_code(&error).into()),
+        };
+
+        match (&inbox, payload) {
+            // A handler that has returned reads no more, and its client may still listen.
+            (InboxSender::Standard(queue), payload) => drop(queue.send(payload)),
+            (InboxSender::Guarded(_), WsPayload::Binary(_)) => {
+                return Some(CloseCode::Unsupported.into())
+            }
+            (InboxSender::Guarded(queue), text) => {
+                if queue.try_send(text).is_err() {
+                    return Some(CloseCode::Policy.into());
+                }
+            }
+        }
     }
 
-    new_registry
+    None
+}
+
+fn close_code(error: &ProtocolError) -> CloseCode {
+    match error {
+        ProtocolError::Overflow => CloseCode::Size,
+        // Text that is not UTF-8.
+        ProtocolError::Io(error) if error.kind() == ErrorKind::InvalidData => CloseCode::Invalid,
+        _ => CloseCode::Protocol,
+    }
+}
+
+static REGISTRIES: OnceCell<RwLock<HashMap<String, Arc<WebSocketRegistry>>>> = OnceCell::new();
+
+/// The registry of a route, the same one for every worker.
+fn registry_of(endpoint: String) -> Arc<WebSocketRegistry> {
+    REGISTRIES
+        .get_or_init(Default::default)
+        .write()
+        .entry(endpoint)
+        .or_default()
+        .clone()
 }
 
 pub async fn start_web_socket(
@@ -460,7 +355,6 @@ pub async fn start_web_socket(
         Ok(permit) => permit,
         Err(response) => return Ok(response),
     };
-    let registry_addr = get_or_init_registry_for_endpoint(endpoint);
 
     let mut query_params = QueryParams::new();
 
@@ -475,27 +369,22 @@ pub async fn start_web_socket(
         }
     }
 
-    let builder = ws::WsResponseBuilder::new(
-        WebSocketConnector {
-            router,
-            task_locals,
-            id: Uuid::new_v4(),
-            upgrade_identity: permit.as_ref().map(|p| p.identity.clone()),
-            registry_addr,
-            query_params,
-            guarded_sender: None,
-            message_sender: None,
-            message_channel: None,
-        },
-        &req,
-        stream,
-    );
-    if let Some(permit) = permit {
-        builder
-            .protocols(&[permit.protocol.as_str()])
-            .frame_size(max_frame_size.min(256 * 1024))
-            .start()
-    } else {
-        builder.frame_size(max_frame_size).start()
-    }
+    let protocol = permit.as_ref().map(|permit| permit.protocol.as_str());
+    let (response, session, frames) =
+        actix_ws::handle_with_protocols(&req, stream, protocol.as_slice())?;
+    let frames = frames.max_frame_size(match permit {
+        Some(_) => max_frame_size.min(GUARDED_FRAME_SIZE),
+        None => max_frame_size,
+    });
+    let connection = Connection {
+        id: Uuid::new_v4(),
+        upgrade_identity: permit.map(|permit| permit.identity),
+        query_params,
+        handlers: router,
+        task_locals,
+        registry: registry_of(endpoint),
+    };
+    actix_web::rt::spawn(connection.serve(session, frames));
+
+    Ok(response)
 }

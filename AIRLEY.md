@@ -114,12 +114,43 @@ thread. Before, each held one, and actix gives a worker 512 threads divided by t
 Measured 2026-12-25, one process: 20 streams with 400 events each went from 18,000 to 412,000 events/s, and from 86 to
 5 us of CPU per event. Of 40 streams that wait at once, 20 got their first event before and 40 after.
 
-## WebSocket handshakes
+## WebSockets
 
-`Robyn.websocket` takes an optional `upgrade_guard` and `subprotocol`. The async guard receives the `Authorization` and
-`DPoP` fields before the upgrade and returns an HTTP status and an opaque identity; only 101 with a valid identity
-upgrades. The handler reads it from `upgrade_identity`. A guarded channel accepts complete text frames up to 256 KiB with
-an inbox of eight messages. A route without a guard is unchanged.
+`actix-web-actors` is deprecated, so a connection is served without actors, by `actix-ws`: one task reads the client's
+frames into the handler's inbox, one writes the queued messages, and the clients of a route share a registry. The Python
+API is the one of Robyn 0.88.0.
+
+**What a client sees.**
+
+- A frame that breaks the protocol closes the connection with its code: 1002, 1007 for text that is not UTF-8, 1009 for
+  one over the size limit. Robyn 0.88.0 read the broken bytes again for ever, on one CPU core, also after the client had
+  left.
+- A closing frame is answered with one of the same code, and `close()` sends one after the messages already queued. A
+  client of an ordinary route also gets the text `Connection closed` first, as before.
+- Only version 13 of the protocol is accepted.
+
+**What a handler sees.**
+
+- `receive()` ends as soon as the client has left or `close()` was called, and then the close handler runs. In Robyn 0.88.0
+  it never ended, and the close handler ran five seconds later. The close handler waits for no slow client.
+- A connection leaves nothing behind. Robyn 0.88.0 kept every one in its registry unless the server closed it.
+- Sending puts a message into the client's queue, which has no limit; a text of `Connection closed` closes nothing.
+
+**Guarded routes.** `Robyn.websocket` takes an optional `upgrade_guard` and `subprotocol`. The async guard receives the
+`Authorization` and `DPoP` fields before the upgrade and returns an HTTP status and an opaque identity; only 101 with a
+valid identity upgrades. The handler reads it from `upgrade_identity`. A guarded connection accepts complete text frames
+up to 256 KiB, else it closes with 1003 or 1009, and with 1008 when more than eight messages wait for the handler.
+
+**Left as they were.** An ordinary route queues without a limit what its handler has not read, and drops fragmented
+messages. The text a close handler returns reaches nobody.
+
+Measured 2026-12-25, one process:
+
+| | Actors | Now |
+| --- | ---: | ---: |
+| Echo of 100 bytes, one client, messages/s | 19,563 | 22,954 |
+| Echo of 200 KiB, four clients, messages/s | 5,467 | 5,715 |
+| Memory after 14,400 short connections | 46 to 104 MiB | 46 to 48 MiB |
 
 ## Signals
 

@@ -1,68 +1,39 @@
-use actix::{ActorFutureExt, AsyncContext, WrapFuture};
-use actix_web_actors::ws::WebsocketContext;
 use pyo3::prelude::*;
 use pyo3_async_runtimes::TaskLocals;
+use std::future::Future;
 
 use crate::types::function_info::FunctionInfo;
 use crate::websockets::WebSocketConnector;
 
+/// Call a connect or close handler and return the text it wants to send, if any. Python is called at once, so
+/// two calls keep their order; the returned future only waits for the answer. A failure is logged.
 pub fn execute_ws_function(
     function: &FunctionInfo,
     task_locals: &TaskLocals,
-    ctx: &mut WebsocketContext<WebSocketConnector>,
-    ws: &WebSocketConnector,
-) {
-    if function.is_async {
-        let fut = match Python::attach(|py| {
-            let handler = function.handler.bind(py).cast()?;
-            let result = handler.call1((ws.clone(),))?;
-            pyo3_async_runtimes::into_future_with_locals(task_locals, result)
-        }) {
-            Ok(fut) => fut,
-            Err(e) => {
-                log::error!("Failed to call async WebSocket handler: {}", e);
-                return;
-            }
-        };
-        let f = async move {
-            match fut.await {
-                Ok(output) => Python::attach(|py| match output.extract::<Option<String>>(py) {
-                    Ok(msg) => msg,
-                    Err(e) => {
-                        log::error!("Failed to extract WebSocket handler result: {}", e);
-                        None
-                    }
-                }),
-                Err(e) => {
-                    log::error!("Async WebSocket handler failed: {}", e);
-                    None
-                }
-            }
+    ws: WebSocketConnector,
+) -> impl Future<Output = Option<String>> {
+    let called = Python::attach(|py| {
+        let result = function.handler.bind(py).call1((ws,))?;
+
+        if function.is_async {
+            pyo3_async_runtimes::into_future_with_locals(task_locals, result).map(Ok)
+        } else {
+            Ok(Err(result.unbind()))
         }
-        .into_actor(ws)
-        .map(|res, _, ctx| {
-            if let Some(msg) = res {
-                ctx.text(msg);
-            }
-        });
-        ctx.spawn(f);
-    } else {
-        Python::attach(|py| {
-            let handler = match function.handler.bind(py).cast() {
-                Ok(h) => h,
-                Err(e) => {
-                    log::error!("Failed to get sync WebSocket handler: {}", e);
-                    return;
-                }
-            };
-            match handler.call1((ws.clone(),)) {
-                Ok(result) => match result.extract::<Option<String>>() {
-                    Ok(Some(op)) => ctx.text(op),
-                    Ok(None) => {}
-                    Err(e) => log::error!("Failed to extract WebSocket handler result: {}", e),
-                },
-                Err(e) => log::error!("Sync WebSocket handler call failed: {}", e),
-            }
-        });
+    });
+
+    async move {
+        let output = match called {
+            Ok(Ok(pending)) => pending.await,
+            Ok(Err(output)) => Ok(output),
+            Err(error) => Err(error),
+        };
+
+        output
+            .and_then(|output| Python::attach(|py| output.extract::<Option<String>>(py)))
+            .unwrap_or_else(|error| {
+                log::error!("WebSocket handler failed: {}", error);
+                None
+            })
     }
 }

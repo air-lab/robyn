@@ -1,6 +1,6 @@
 //! Optional, route-specific authorization before the HTTP 101 response.
+use actix_http::ws;
 use actix_web::{http::StatusCode, HttpRequest, HttpResponse};
-use actix_web_actors::ws;
 use pyo3::prelude::*;
 use pyo3_async_runtimes::TaskLocals;
 use std::time::Duration;
@@ -20,7 +20,7 @@ fn credentials(req: &HttpRequest, protocol: &str) -> Result<(String, String), St
         || headers.contains_key("cookie")
         || headers.contains_key("origin")
         || headers.contains_key("sec-websocket-extensions")
-        || ws::handshake(req).is_err()
+        || ws::handshake(req.head()).is_err()
     {
         return Err(StatusCode::BAD_REQUEST);
     }

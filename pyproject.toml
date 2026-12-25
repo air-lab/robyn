@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "robyn"
-version = "0.88.0+airley.16"
+version = "0.88.0+airley.17"
 description = "A Super Fast Async Python Web Framework with a Rust runtime."
 readme = "README.md"
 authors = [{ name = "Sanskar Jethi", email = "sansyrox@gmail.com" }]
