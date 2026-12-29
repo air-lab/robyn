@@ -308,8 +308,10 @@ async fn read(
             (InboxSender::Guarded(_), WsPayload::Binary(_)) => {
                 return Some(CloseCode::Unsupported.into())
             }
+            // A full inbox stops the reading, so TCP holds the client back until the handler has taken a message.
+            // Closing instead would end every new connection of a client that sends the same messages again.
             (InboxSender::Guarded(queue), text) => {
-                if queue.try_send(text).is_err() {
+                if queue.send(text).await.is_err() {
                     return Some(CloseCode::Policy.into());
                 }
             }

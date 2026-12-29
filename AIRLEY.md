@@ -139,7 +139,8 @@ API is the one of Robyn 0.88.0.
 **Guarded routes.** `Robyn.websocket` takes an optional `upgrade_guard` and `subprotocol`. The async guard receives the
 `Authorization` and `DPoP` fields before the upgrade and returns an HTTP status and an opaque identity; only 101 with a
 valid identity upgrades. The handler reads it from `upgrade_identity`. A guarded connection accepts complete text frames
-up to 256 KiB, else it closes with 1003 or 1009, and with 1008 when more than eight messages wait for the handler.
+up to 256 KiB, else it closes with 1003 or 1009. While eight messages wait for the handler, the server reads no more from
+the client, so TCP holds it back and memory stays bounded; pings wait as well.
 
 **Left as they were.** An ordinary route queues without a limit what its handler has not read, and drops fragmented
 messages. The text a close handler returns reaches nobody.
