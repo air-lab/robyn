@@ -11,7 +11,7 @@ import warnings
 
 import pytest
 
-from robyn import Robyn, SubRouter
+from robyn import Robyn, SubRouter, TestClient
 
 
 def _http_paths(app: Robyn) -> set[str]:
@@ -197,3 +197,34 @@ def test_modern_syntax_does_not_warn():
         warnings.simplefilter("error", DeprecationWarning)
         SubRouter(prefix="/clean")
         SubRouter("/clean2")
+
+
+def test_a_hook_of_a_subrouter_carries_every_prefix():
+    app = Robyn(__file__)
+    v1 = SubRouter(prefix="/v1")
+    billing = SubRouter(prefix="/billing")
+
+    billing.before_request("/refund")(lambda request: request)
+    billing.after_request("/")(lambda response: response)
+    billing.before_request()(lambda request: request)
+    v1.include_router(billing)
+    app.include_router(v1)
+
+    assert _middleware_paths(app) == {"/v1/billing/refund", "/v1/billing"}
+    assert len(app.middleware_router.global_middlewares) == 1
+
+
+def test_the_test_client_runs_the_path_hooks_the_server_runs():
+    app = Robyn(__file__)
+    ran = []
+
+    for path in ("/admin/:id", "/admin/settings"):
+        app.before_request(path)(lambda request, path=path: ran.append(path) or request)
+
+    app.post("/admin/:id")(lambda request: "ok")
+
+    with TestClient(app) as client:
+        client.post("/admin/7")
+        assert ran == ["/admin/:id"]
+        client.post("/admin/settings")
+        assert ran == ["/admin/:id", "/admin/:id", "/admin/settings"]

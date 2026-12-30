@@ -1114,6 +1114,14 @@ class SubRouter(BaseRobyn):
         """
         return super().add_route(route_type, self.__add_prefix(endpoint), handler, *args, **kwargs)
 
+    def before_request(self, endpoint: str | None = None) -> Callable[..., None]:
+        """As on the app; the path of the hook is relative to the prefix, as the path of a route is."""
+        return super().before_request(self.__add_prefix(endpoint) if endpoint else endpoint)
+
+    def after_request(self, endpoint: str | None = None) -> Callable[..., None]:
+        """As on the app; the path of the hook is relative to the prefix, as the path of a route is."""
+        return super().after_request(self.__add_prefix(endpoint) if endpoint else endpoint)
+
     def __add_prefix(self, endpoint: str):
         # Normalize prefix, treating empty as empty (not root)
         normalized_prefix = _normalize_endpoint(self.prefix, treat_empty_as_root=True)

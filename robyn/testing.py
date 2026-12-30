@@ -30,7 +30,7 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 from robyn.robyn import Headers, MiddlewareType, QueryParams, Request, Response, Url
 
@@ -95,11 +95,13 @@ class _RouteTable:
         self._entries.append((_compile_route_pattern(path_pattern), value))
 
     def match(self, path: str) -> Tuple[Optional[Any], Dict[str, str]]:
+        return next(self.matches(path), (None, {}))
+
+    def matches(self, path: str) -> Iterator[Tuple[Any, Dict[str, str]]]:
         for compiled, value in self._entries:
             m = compiled.match(path)
             if m:
-                return value, {k: v for k, v in m.groupdict().items() if v is not None}
-        return None, {}
+                yield value, {k: v for k, v in m.groupdict().items() if v is not None}
 
 
 # ---------------------------------------------------------------------------
@@ -134,8 +136,8 @@ class TestClient:
         self._http_routes: Dict[str, _RouteTable] = {}
         self._global_before: list = []
         self._global_after: list = []
-        self._mw_before: Dict[str, _RouteTable] = {}
-        self._mw_after: Dict[str, _RouteTable] = {}
+        self._mw_before = _RouteTable()
+        self._mw_after = _RouteTable()
 
         self._build()
 
@@ -153,11 +155,8 @@ class TestClient:
                 self._global_after.append(mw.function)
 
         for mw in self.app.middleware_router.get_route_middlewares():
-            mw_method = _method_str(mw.route_type)
-            if mw.middleware_type == MiddlewareType.BEFORE_REQUEST:
-                self._mw_before.setdefault(mw_method, _RouteTable()).add(mw.route, mw.function)
-            else:
-                self._mw_after.setdefault(mw_method, _RouteTable()).add(mw.route, mw.function)
+            table = self._mw_before if mw.middleware_type == MiddlewareType.BEFORE_REQUEST else self._mw_after
+            table.add(mw.route, mw)
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -172,6 +171,13 @@ class TestClient:
         self.close()
 
     # -- internals ----------------------------------------------------------
+
+    @staticmethod
+    def _path_hooks(table: _RouteTable, method: str, path: str) -> Iterator[Tuple[Any, Dict[str, str]]]:
+        """Every hook whose path matches, in the order of registration; one without a method runs for all."""
+        for mw, params in table.matches(path):
+            if mw.route_type is None or _method_str(mw.route_type) == method:
+                yield mw.function, params
 
     def _call(self, fn_info, *args):
         """Call a handler (sync or async) and return its result."""
@@ -226,16 +232,13 @@ class TestClient:
                 request = result
 
         # ---- before middleware (route-specific) ---------------------------
-        mw_table = self._mw_before.get(method)
-        if mw_table is not None:
-            mw_fn, mw_params = mw_table.match(path)
-            if mw_fn is not None:
-                request.path_params = mw_params
-                result = self._call(mw_fn, request)
-                if result is not None:
-                    if isinstance(result, Response):
-                        return self._to_test_response(result)
-                    request = result
+        for mw_fn, mw_params in self._path_hooks(self._mw_before, method, path):
+            request.path_params = mw_params
+            result = self._call(mw_fn, request)
+            if result is not None:
+                if isinstance(result, Response):
+                    return self._to_test_response(result)
+                request = result
 
         # ---- route match --------------------------------------------------
         route_table = self._http_routes.get(method)
@@ -280,11 +283,8 @@ class TestClient:
             response = self._call_after_mw(mw_fn, request, response)
 
         # ---- after middleware (route-specific) ----------------------------
-        mw_table = self._mw_after.get(method)
-        if mw_table is not None:
-            mw_fn, _ = mw_table.match(path)
-            if mw_fn is not None:
-                response = self._call_after_mw(mw_fn, request, response)
+        for mw_fn, _ in self._path_hooks(self._mw_after, method, path):
+            response = self._call_after_mw(mw_fn, request, response)
 
         return self._to_test_response(response)
 

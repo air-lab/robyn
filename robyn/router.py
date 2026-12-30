@@ -73,7 +73,7 @@ class RouteMiddleware(NamedTuple):
     middleware_type: MiddlewareType
     route: str
     function: FunctionInfo
-    route_type: HttpMethod
+    route_type: HttpMethod | None  # None runs for every method
 
 
 class GlobalMiddleware(NamedTuple):
@@ -522,7 +522,7 @@ class MiddlewareRouter(BaseRouter):
         self,
         middleware_type: MiddlewareType,
         endpoint: str,
-        route_type: HttpMethod,
+        route_type: HttpMethod | None,
         handler: Callable,
         injected_dependencies: dict,
     ) -> Callable:
@@ -592,7 +592,7 @@ class MiddlewareRouter(BaseRouter):
 
         Rules:
             If endpoint is None, the middleware is added as a global middleware.
-            If endpoint is provided, the middleware is added to that specific endpoint.
+            If endpoint is provided, the middleware is added to that specific endpoint, for every HTTP method.
             Only None is supported for global middleware, empty string is not supported.
             empty string or "/" is considered as root endpoint.
 
@@ -627,12 +627,12 @@ class MiddlewareRouter(BaseRouter):
                     self.add_route(
                         middleware_type,
                         endpoint,
-                        HttpMethod.GET,
+                        None,
                         async_inner_handler,
                         injected_dependencies,
                     )
                 else:
-                    self.add_route(middleware_type, endpoint, HttpMethod.GET, inner_handler, injected_dependencies)
+                    self.add_route(middleware_type, endpoint, None, inner_handler, injected_dependencies)
             else:
                 params = dict(inspect.signature(handler).parameters)
 

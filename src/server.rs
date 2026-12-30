@@ -544,34 +544,21 @@ impl Server {
             .unwrap();
     }
 
-    /// Add a new route to the routing tables
+    /// Add a hook for the paths that match a route, for one method or, with `None`, every one
     /// can be called after the server has been started
+    #[pyo3(signature = (middleware_type, route, function, http_method=None))]
     pub fn add_middleware_route(
         &self,
         middleware_type: &MiddlewareType,
         route: &str,
         function: FunctionInfo,
-        http_method: HttpMethod,
-    ) {
-        let mut endpoint_prefixed_with_method = http_method.to_string();
+        http_method: Option<HttpMethod>,
+    ) -> PyResult<()> {
+        let route = format!("/{}", route.trim_start_matches('/'));
 
-        if !route.starts_with('/') {
-            endpoint_prefixed_with_method.push('/');
-        }
-
-        endpoint_prefixed_with_method.push_str(route);
-
-        Python::attach(|py| {
-            self.middleware_router
-                .add_route(
-                    py,
-                    middleware_type,
-                    &endpoint_prefixed_with_method,
-                    function,
-                    None,
-                )
-                .unwrap()
-        });
+        self.middleware_router
+            .add_path_hook(middleware_type, http_method, &route, function)
+            .map_err(|e| PyValueError::new_err(format!("Invalid path of a hook {route} - {e}")))
     }
 
     /// Add a new web socket route to the routing tables
@@ -691,7 +678,8 @@ async fn index(
         }
     };
 
-    let route = format!("{}{}", req.method(), request.url.path);
+    // The path hooks of both kinds are those of the path that was asked for, also when a hook changes it.
+    let asked_path = request.url.path.clone();
     let mut held_slot = None;
 
     // Allocate a single `contextvars.Context` for the full request lifecycle so
@@ -722,7 +710,11 @@ async fn index(
 
     // Before middleware
     let global_before = middleware_router.get_global_middlewares(&MiddlewareType::BeforeRequest);
-    let route_before = middleware_router.get_route(&MiddlewareType::BeforeRequest, &route);
+    let route_before = middleware_router.get_path_hooks(
+        &MiddlewareType::BeforeRequest,
+        &http_method,
+        &asked_path,
+    );
     let mut before = BeforeRequest {
         request,
         answer: None,
@@ -732,7 +724,7 @@ async fn index(
         let (route_hooks, route_params) = route_before.unzip();
         let hooks = global_before
             .iter()
-            .chain(route_hooks.iter().flat_map(|hooks| hooks.iter()));
+            .chain(route_hooks.iter().flatten().map(Arc::as_ref));
         let outcome = async {
             set_path_params(&before.request, route_params)?;
             run_hooks(hooks, &request_context, &mut before).await?;
@@ -828,7 +820,11 @@ async fn index(
 
     // After middleware
     let global_after = middleware_router.get_global_middlewares(&MiddlewareType::AfterRequest);
-    let route_after = middleware_router.get_route(&MiddlewareType::AfterRequest, &route);
+    let route_after = middleware_router.get_path_hooks(
+        &MiddlewareType::AfterRequest,
+        &http_method,
+        &asked_path,
+    );
 
     if !global_after.is_empty() || route_after.is_some() {
         // A streamed answer has no body to hand to a hook; it passes as it is.
@@ -836,7 +832,7 @@ async fn index(
             let route_hooks = route_after.map(|(hooks, _)| hooks);
             let hooks = global_after
                 .iter()
-                .chain(route_hooks.iter().flat_map(|hooks| hooks.iter()));
+                .chain(route_hooks.iter().flatten().map(Arc::as_ref));
             let handed = Python::attach(|py| standard.into_pyobject(py).map(Bound::unbind));
             let outcome = match handed {
                 Ok(standard) => {

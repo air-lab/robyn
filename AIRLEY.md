@@ -97,6 +97,12 @@ still return another request, or any object with the attributes of one. The body
 `bytes` only when a hook reads `response.description`. Sync hooks in a row run under one GIL acquisition. `Headers`
 holds a map of two shards instead of four per CPU core.
 
+A hook with a path runs for every HTTP method, and on a `SubRouter` its path is relative to the prefix, as the path of
+a route is; Robyn 0.88.0 ran it for GET only and ignored the prefix, so a guard on a path let the other requests pass.
+Every hook whose path matches runs: the global ones first, then those with a path, in the order they were added. A
+hook of `/admin/settings` therefore never takes the place of the one of `/admin/:id`. `path_params` holds the names of
+all paths that matched. A path that cannot be a route raises `ValueError` at the start.
+
 A server thread keeps one Python thread state for its whole life. A thread-local of Python code therefore outlives the
 request, as on any Python thread; a context variable does not, because each request runs in its own `contextvars.Context`.
 

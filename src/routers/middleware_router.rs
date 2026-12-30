@@ -2,88 +2,45 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use anyhow::{Context, Error, Result};
+use anyhow::{Context, Result};
 use matchit::Router as MatchItRouter;
-use pyo3::{Bound, Python};
 
-use crate::routers::Router;
 use crate::types::function_info::{FunctionInfo, MiddlewareType};
+use crate::types::HttpMethod;
 
-// A route may carry more than one middleware of the same kind (e.g. an
-// `auth_required` handler plus a custom `@before_request`), so each route
-// template maps to a *list* of middlewares run in registration order (#1158,
-// #828). matchit stores a single value per template, hence the Vec.
-//
 // Every list is shared, not cloned per request: a clone of the Python handles inside takes the GIL.
 type Hooks = Arc<Vec<FunctionInfo>>;
-type RouteMap = RwLock<MatchItRouter<Hooks>>;
 
-pub struct MiddlewareRouter {
-    globals: HashMap<MiddlewareType, RwLock<Hooks>>,
-    routes: HashMap<MiddlewareType, RouteMap>,
-    has_middleware: AtomicBool,
+/// A hook of the paths that match a template. The template is the only entry of a router of its own, so it matches
+/// exactly the paths that a route written the same way does.
+struct PathHook {
+    /// `None` runs for every method.
+    method: Option<HttpMethod>,
+    template: MatchItRouter<()>,
+    function: Arc<FunctionInfo>,
 }
 
-impl Router<(Hooks, HashMap<String, String>), MiddlewareType> for MiddlewareRouter {
-    fn add_route<'py>(
-        &self,
-        _py: Python,
-        route_type: &MiddlewareType,
-        route: &str,
-        function: FunctionInfo,
-        _event_loop: Option<Bound<'py, pyo3::PyAny>>,
-    ) -> Result<(), Error> {
-        let table = self.routes.get(route_type).context("No relevant map")?;
-        let mut table = table.write().unwrap();
+#[derive(Default)]
+struct HooksOfType {
+    global: RwLock<Hooks>,
+    of_paths: RwLock<Vec<PathHook>>,
+}
 
-        // Append to the existing chain if this route template is already
-        // registered, otherwise start a new one. Registering the same route
-        // template twice used to panic on the matchit insert conflict (#1158).
-        if table.at(route).is_ok() {
-            Arc::make_mut(table.at_mut(route).unwrap().value).push(function);
-        } else {
-            table.insert(route.to_string(), Arc::new(vec![function]))?;
-        }
-        self.has_middleware.store(true, Ordering::Release);
-
-        Ok(())
-    }
-
-    fn get_route(
-        &self,
-        route_method: &MiddlewareType,
-        route: &str,
-    ) -> Option<(Hooks, HashMap<String, String>)> {
-        let table = self.routes.get(route_method)?;
-
-        let table_lock = table.read().ok()?;
-        let res = table_lock.at(route).ok()?;
-        let mut route_params = HashMap::new();
-        for (key, value) in res.params.iter() {
-            route_params.insert(key.to_string(), value.to_string());
-        }
-
-        Some((Arc::clone(res.value), route_params))
-    }
+/// The hooks of a request: the global ones, then every one whose path matches, both in the order they were added.
+/// One router for all paths gives a request the closest template only, so a hook of `/admin/settings` would take the
+/// guard of `/admin/:id` away from that page.
+pub struct MiddlewareRouter {
+    hooks: HashMap<MiddlewareType, HooksOfType>,
+    has_middleware: AtomicBool,
 }
 
 impl MiddlewareRouter {
     pub fn new() -> Self {
-        let mut globals = HashMap::new();
-        globals.insert(MiddlewareType::BeforeRequest, RwLock::default());
-        globals.insert(MiddlewareType::AfterRequest, RwLock::default());
-        let mut routes = HashMap::new();
-        routes.insert(
-            MiddlewareType::BeforeRequest,
-            RwLock::new(MatchItRouter::new()),
-        );
-        routes.insert(
-            MiddlewareType::AfterRequest,
-            RwLock::new(MatchItRouter::new()),
-        );
         Self {
-            globals,
-            routes,
+            hooks: HashMap::from([
+                (MiddlewareType::BeforeRequest, HooksOfType::default()),
+                (MiddlewareType::AfterRequest, HooksOfType::default()),
+            ]),
             has_middleware: AtomicBool::new(false),
         }
     }
@@ -94,17 +51,67 @@ impl MiddlewareRouter {
         function: FunctionInfo,
     ) -> Result<()> {
         let hooks = self
-            .globals
+            .hooks
             .get(middleware_type)
             .context("No relevant map")?;
 
-        Arc::make_mut(&mut hooks.write().unwrap()).push(function);
+        Arc::make_mut(&mut hooks.global.write().unwrap()).push(function);
+        self.has_middleware.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Add a hook for the paths that match `route`, and for one method or, with `None`, every one.
+    pub fn add_path_hook(
+        &self,
+        middleware_type: &MiddlewareType,
+        method: Option<HttpMethod>,
+        route: &str,
+        function: FunctionInfo,
+    ) -> Result<()> {
+        let hooks = self
+            .hooks
+            .get(middleware_type)
+            .context("No relevant map")?;
+        let mut template = MatchItRouter::new();
+
+        template.insert(route, ())?;
+        hooks.of_paths.write().unwrap().push(PathHook {
+            method,
+            template,
+            function: Arc::new(function),
+        });
         self.has_middleware.store(true, Ordering::Release);
         Ok(())
     }
 
     pub fn get_global_middlewares(&self, middleware_type: &MiddlewareType) -> Hooks {
-        Arc::clone(&self.globals.get(middleware_type).unwrap().read().unwrap())
+        Arc::clone(&self.hooks[middleware_type].global.read().unwrap())
+    }
+
+    /// The hooks whose path matches, and the parameters under the names of all their templates; `None` when none does.
+    pub fn get_path_hooks(
+        &self,
+        middleware_type: &MiddlewareType,
+        method: &HttpMethod,
+        path: &str,
+    ) -> Option<(Vec<Arc<FunctionInfo>>, HashMap<String, String>)> {
+        let mut functions = Vec::new();
+        let mut params = HashMap::new();
+
+        for hook in self.hooks[middleware_type].of_paths.read().unwrap().iter() {
+            if hook.method.as_ref().is_some_and(|only| only != method) {
+                continue;
+            }
+
+            if let Ok(matched) = hook.template.at(path) {
+                let named = matched.params.iter();
+
+                params.extend(named.map(|(name, value)| (name.to_string(), value.to_string())));
+                functions.push(Arc::clone(&hook.function));
+            }
+        }
+
+        (!functions.is_empty()).then_some((functions, params))
     }
 
     pub fn has_any_middleware(&self) -> bool {
