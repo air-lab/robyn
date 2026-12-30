@@ -17,6 +17,21 @@ logger = logging.getLogger(__name__)
 _running_streams: set[asyncio.Task[None]] = set()
 
 
+def _own_headers() -> property:
+    """The `headers` of a response: a copy of what is assigned, as the Rust `Response` makes one.
+
+    The application may give one object to many answers, and none may carry what another one set.
+    """
+
+    def get(self) -> Headers:
+        return self._headers
+
+    def assign(self, headers: Headers) -> None:
+        self._headers = headers.copy()
+
+    return property(get, assign)
+
+
 class FileResponse:
     def __init__(
         self,
@@ -28,6 +43,8 @@ class FileResponse:
         self.description = ""
         self.status_code = status_code or 200
         self.headers = headers or Headers({"Content-Disposition": "attachment"})
+
+    headers = _own_headers()
 
 
 def html(html: str) -> Response:
@@ -425,6 +442,8 @@ class StreamingResponse:
         if media_type == "text/event-stream":
             self.headers.set("Content-Type", "text/event-stream")
             # Cache-Control and Connection headers are set by Rust layer with optimized headers
+
+    headers = _own_headers()
 
 
 def SSEResponse(

@@ -116,6 +116,14 @@ holds a map of two shards instead of four per CPU core.
 event loop, and takes the place of the bytes. Reading `body` first and `body_bytes` after it therefore costs both
 ways. What a hook writes to `body` shows in both.
 
+A response has headers of its own. `Response`, `StreamingResponse` and `FileResponse` copy the `Headers` object they
+are given, and so does `response.headers = ...`; `Request` does the same with its headers and query parameters. Robyn
+0.88.0 kept the object itself, so an application that made all its answers from one collected on it what each request
+had set, a cookie of another client for example, and sent it with every later answer. Changing `response.headers`
+works as before; changing the object the response was made of no longer changes the response. `Headers.copy()` makes a
+copy by hand. The dicts of a `Request` that an application builds, its path parameters and form data, stay the ones it
+gave.
+
 A hook with a path runs for every HTTP method, and on a `SubRouter` its path is relative to the prefix, as the path of
 a route is; Robyn 0.88.0 ran it for GET only and ignored the prefix, so a guard on a path let the other requests pass.
 Every hook whose path matches runs: the global ones first, then those with a path, in the order they were added. A

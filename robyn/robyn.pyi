@@ -368,6 +368,9 @@ class Headers:
         """
         pass
 
+    def copy(self) -> Headers:
+        """Another object with the same headers; a response and a request copy the headers they are given."""
+
     def to_dict(self) -> dict[str, str]:
         """
         Returns all headers as a flat dictionary mapping each header name to its

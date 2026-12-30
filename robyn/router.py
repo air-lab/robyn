@@ -28,11 +28,8 @@ _logger = logging.getLogger(__name__)
 
 
 # Prebuilt Headers singletons reused across every request so the hot path
-# doesn't allocate a fresh DashMap per response. These objects are passed
-# into `Response(...)` as-is; the Rust side clones them into an independent
-# `Headers` struct during extraction, so server-side header injection never
-# mutates the singleton. Handlers that return a bare dict/list/str/bytes
-# never receive the Response and can't mutate it either.
+# doesn't build one from a dict per response. `Response(...)` copies them, so
+# nothing that is set on a response reaches these objects.
 _JSON_HEADERS = Headers({"Content-Type": "application/json"})
 _TEXT_HEADERS = Headers({"Content-Type": "text/plain"})
 _REQUEST_PARAM_NAMES = {"r", "req", "request"}

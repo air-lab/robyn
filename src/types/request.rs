@@ -614,10 +614,11 @@ impl Body {
 
 #[pyclass(name = "Request")]
 pub struct PyRequest {
-    /// Shared, as the headers are: a getter of a Rust value would copy all parameters on every read.
-    #[pyo3(get, set)]
+    // The hooks and the handler share these two objects: a getter of a Rust value would copy all parameters on every
+    // read. What the application sets is copied, because it may give one object to many requests.
+    #[pyo3(get)]
     pub query_params: Py<QueryParams>,
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub headers: Py<Headers>,
     #[pyo3(get, set)]
     pub path_params: Py<PyDict>,
@@ -650,8 +651,8 @@ impl PyRequest {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         py: Python<'_>,
-        query_params: Py<QueryParams>,
-        headers: Py<Headers>,
+        query_params: QueryParams,
+        headers: Headers,
         path_params: Py<PyDict>,
         body: Py<PyAny>,
         method: String,
@@ -663,10 +664,10 @@ impl PyRequest {
         session: Option<Py<PyAny>>,
         multipart_parts: Option<Py<PyList>>,
         body_stream: Option<Py<PyBodyStream>>,
-    ) -> Self {
-        Self {
-            query_params,
-            headers,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            query_params: Py::new(py, query_params)?,
+            headers: Py::new(py, headers)?,
             path_params,
             identity,
             body: Mutex::new(Body::Shown(body)),
@@ -678,7 +679,19 @@ impl PyRequest {
             ip_addr,
             session,
             body_stream,
-        }
+        })
+    }
+
+    #[setter]
+    pub fn set_query_params(&mut self, py: Python, query_params: QueryParams) -> PyResult<()> {
+        self.query_params = Py::new(py, query_params)?;
+        Ok(())
+    }
+
+    #[setter]
+    pub fn set_headers(&mut self, py: Python, headers: Headers) -> PyResult<()> {
+        self.headers = Py::new(py, headers)?;
+        Ok(())
     }
 
     #[getter]

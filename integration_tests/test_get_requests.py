@@ -103,3 +103,13 @@ def test_cookie_overwrite(session):
 
     # Same-name cookies should be overwritten, final value should be used
     assert response.cookies["session"] == "final-value"
+
+
+def test_a_header_of_one_answer_is_not_on_the_next(session):
+    """Every answer made of one `Headers` object carried what the answers before it had set, another client's included."""
+    marked = requests.get("http://127.0.0.1:8080/shared-headers?tenant=a")
+    plain = requests.get("http://127.0.0.1:8080/shared-headers")
+
+    assert (marked.headers["X-Common"], marked.headers["X-Tenant"]) == ("1", "a")
+    assert plain.headers["X-Common"] == "1"
+    assert "X-Tenant" not in plain.headers

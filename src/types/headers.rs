@@ -160,6 +160,11 @@ impl Headers {
         }
     }
 
+    /// Another object with the same headers.
+    pub fn copy(&self) -> Self {
+        self.clone()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.headers.is_empty()
     }

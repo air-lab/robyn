@@ -484,7 +484,7 @@ pub struct PyResponse {
     pub status_code: u16,
     #[pyo3(get)]
     pub response_type: String,
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub headers: Py<Headers>,
     description: Description,
     #[pyo3(get)]
@@ -517,12 +517,28 @@ impl PyResponse {
 pub struct PyStreamingResponse {
     #[pyo3(get)]
     pub status_code: u16,
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub headers: Py<Headers>,
     #[pyo3(get)]
     pub content: Py<PyAny>,
     #[pyo3(get)]
     pub media_type: String,
+}
+
+/// The headers of one response, copied from the object they are given in. An application may build all its answers from
+/// one object; kept as it is, that object would carry what one answer sets into every later one.
+fn own_headers(given: &Bound<'_, PyAny>) -> PyResult<Py<Headers>> {
+    let headers = if let Ok(dict) = given.cast::<PyDict>() {
+        Headers::new(Some(dict))
+    } else if let Ok(headers) = given.extract::<Headers>() {
+        headers
+    } else {
+        return Err(PyTypeError::new_err(
+            "headers must be a Headers instance or a dict",
+        ));
+    };
+
+    Py::new(given.py(), headers)
 }
 
 #[pymethods]
@@ -539,16 +555,7 @@ impl PyStreamingResponse {
         let media_type = media_type.unwrap_or_else(|| "text/event-stream".to_string());
 
         let headers_output: Py<Headers> = if let Some(headers) = headers {
-            if let Ok(headers_dict) = headers.cast::<PyDict>() {
-                let headers = Headers::new(Some(headers_dict));
-                Py::new(py, headers)?
-            } else if let Ok(headers) = headers.extract::<Py<Headers>>() {
-                headers
-            } else {
-                return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                    "headers must be a Headers instance or a dict",
-                ));
-            }
+            own_headers(&headers)?
         } else {
             let mut headers = Headers::new(None);
             if media_type == "text/event-stream" {
@@ -568,6 +575,12 @@ impl PyStreamingResponse {
             content,
             media_type,
         })
+    }
+
+    #[setter]
+    pub fn set_headers(&mut self, headers: Bound<'_, PyAny>) -> PyResult<()> {
+        self.headers = own_headers(&headers)?;
+        Ok(())
     }
 }
 
@@ -606,22 +619,9 @@ impl PyResponse {
 
         check_body_type(py, &description)?;
 
-        let headers_output: Py<Headers> = if let Some(headers) = headers {
-            if let Ok(headers_dict) = headers.cast::<PyDict>() {
-                // Here you'd have logic to create a Headers instance from a PyDict
-                // For simplicity, let's assume you have a method `from_dict` on Headers for this
-                let headers = Headers::new(Some(headers_dict)); // Hypothetical method
-                Py::new(py, headers)?
-            } else if let Ok(headers) = headers.extract::<Py<Headers>>() {
-                // If it's already a Py<Headers>, use it directly
-                headers
-            } else {
-                return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                    "headers must be a Headers instance or a dict",
-                ));
-            }
-        } else {
-            Py::new(py, Headers::new(None))?
+        let headers_output: Py<Headers> = match headers {
+            Some(headers) => own_headers(&headers)?,
+            None => Py::new(py, Headers::new(None))?,
         };
 
         let cookies: Py<Cookies> = Py::new(py, Cookies::new())?;
@@ -635,6 +635,12 @@ impl PyResponse {
             file_path: None,
             cookies,
         })
+    }
+
+    #[setter]
+    pub fn set_headers(&mut self, headers: Bound<'_, PyAny>) -> PyResult<()> {
+        self.headers = own_headers(&headers)?;
+        Ok(())
     }
 
     #[getter]

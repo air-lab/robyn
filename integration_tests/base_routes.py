@@ -291,6 +291,19 @@ async def async_middlewares(request: Request):
     return "async middlewares"
 
 
+SHARED_HEADERS = Headers({"X-Common": "1"})
+
+
+@app.get("/shared-headers")
+def shared_headers(request: Request):
+    response = Response(200, SHARED_HEADERS, "")
+
+    if tenant := request.query_params.get("tenant"):
+        response.headers.set("X-Tenant", tenant)
+
+    return response
+
+
 @app.post("/raw-body/:order")
 def raw_body(request: Request):
     """Show the body as text and as bytes, in the order asked for."""
