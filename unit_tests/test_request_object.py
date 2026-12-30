@@ -42,3 +42,24 @@ def test_request_json_accepts_bytes_body():
     )
 
     assert request.json() == {"hello": "world", "count": 1}
+
+
+def test_query_params_belong_to_the_request():
+    """Every read once copied all parameters: a change was lost, and a loop over them took quadratic time."""
+    request = Request(
+        query_params=QueryParams(),
+        headers=Headers({}),
+        path_params={},
+        body="",
+        method="GET",
+        url=Url(scheme="https", host="localhost", path="/user"),
+        ip_addr=None,
+        identity=None,
+        form_data={},
+        files={},
+    )
+
+    request.query_params.set("a", "1")
+
+    assert request.query_params.get("a", None) == "1"
+    assert request.query_params is request.query_params

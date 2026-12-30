@@ -390,7 +390,7 @@ impl Request {
         }
 
         let request = PyRequest {
-            query_params: self.query_params,
+            query_params: Py::new(py, self.query_params)?,
             path_params,
             headers,
             body: body.into(),
@@ -571,8 +571,9 @@ impl Request {
 #[pyclass(name = "Request")]
 #[derive(Clone)]
 pub struct PyRequest {
+    /// Shared, as the headers are: a getter of a Rust value would copy all parameters on every read.
     #[pyo3(get, set)]
-    pub query_params: QueryParams,
+    pub query_params: Py<QueryParams>,
     #[pyo3(get, set)]
     pub headers: Py<Headers>,
     #[pyo3(get, set)]
@@ -606,7 +607,7 @@ impl PyRequest {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         py: Python<'_>,
-        query_params: QueryParams,
+        query_params: Py<QueryParams>,
         headers: Py<Headers>,
         path_params: Py<PyDict>,
         body: Py<PyAny>,
