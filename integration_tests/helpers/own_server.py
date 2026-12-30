@@ -14,13 +14,13 @@ def _free_port() -> int:
 
 
 @contextmanager
-def own_server(app_file: str, **env: str):
+def own_server(app_file: str, output=None, **env: str):
     """Run an application of this folder in a process of its own, for tests that need other settings or hooks than
-    `base_routes.py`. Yields its port."""
+    `base_routes.py`. Yields its port; what it prints goes to the file `output`."""
     port = _free_port()
     path = pathlib.Path(__file__).parent.parent / app_file
     settings = {**os.environ, "ROBYN_HOST": "127.0.0.1", "ROBYN_PORT": str(port), **env}
-    process = subprocess.Popen(["python3", str(path)], env=settings, start_new_session=True)
+    process = subprocess.Popen(["python3", str(path)], env=settings, stdout=output, stderr=output, start_new_session=True)
 
     try:
         deadline = time.monotonic() + 15

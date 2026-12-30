@@ -456,21 +456,9 @@ async fn handle_multipart(
 }
 
 impl Request {
-    /// Build the Python-facing request. Every buffered body is read through a `BufferedPayload`, so
-    /// it stays within `body_limits`, and the memory it takes is charged to `share`. A route with
-    /// stream limits reads no body here: the request carries a `BodyStream`, and the returned pump
-    /// feeds it.
-    pub async fn from_actix_request(
-        req: &HttpRequest,
-        payload: SharedPayload,
-        global_headers: &Headers,
-        body_limits: &BodyLimits,
-        share: &BodyShare,
-        stream_limits: Option<&BodyStreamLimits>,
-    ) -> Result<(Self, Option<BodyPump>), Error> {
+    /// The request as its first line and its headers tell it, with an empty body.
+    pub fn without_body(req: &HttpRequest, global_headers: &Headers) -> Self {
         let mut query_params: QueryParams = QueryParams::new();
-        let mut form_data: HashMap<String, String> = HashMap::new();
-        let mut multipart_parts = Vec::new();
 
         if !req.query_string().is_empty() {
             let split = req.query_string().split('&');
@@ -485,6 +473,39 @@ impl Request {
 
         let mut headers = Headers::from_actix_headers(req.headers());
         headers.extend(global_headers);
+
+        let url = Url::new(
+            req.connection_info().scheme(),
+            req.connection_info().host(),
+            route_path(req),
+        );
+
+        Self {
+            query_params,
+            headers,
+            method: req.method().as_str().to_owned(),
+            url,
+            ip_addr: req.peer_addr().map(|val| val.ip().to_string()),
+            ..Self::default()
+        }
+    }
+
+    /// Build the Python-facing request. Every buffered body is read through a `BufferedPayload`, so
+    /// it stays within `body_limits`, and the memory it takes is charged to `share`. A route with
+    /// stream limits reads no body here: the request carries a `BodyStream`, and the returned pump
+    /// feeds it.
+    pub async fn from_actix_request(
+        req: &HttpRequest,
+        payload: SharedPayload,
+        global_headers: &Headers,
+        body_limits: &BodyLimits,
+        share: &BodyShare,
+        stream_limits: Option<&BodyStreamLimits>,
+    ) -> Result<(Self, Option<BodyPump>), Error> {
+        let request = Self::without_body(req, global_headers);
+        let headers = &request.headers;
+        let mut form_data: HashMap<String, String> = HashMap::new();
+        let mut multipart_parts = Vec::new();
 
         // A streamed body checks its declared length itself, when the handler first reads it.
         let declared_length = match stream_limits {
@@ -541,28 +562,13 @@ impl Request {
             body_local
         };
 
-        let url = Url::new(
-            req.connection_info().scheme(),
-            req.connection_info().host(),
-            route_path(req),
-        );
-        let ip_addr = req.peer_addr().map(|val| val.ip().to_string());
-
         Ok((
             Self {
-                query_params,
-                headers,
-                method: req.method().as_str().to_owned(),
-                path_params: HashMap::new(),
                 body,
-                url,
-                ip_addr,
-                identity: None,
                 form_data: Some(form_data),
-                files: None,
                 multipart_parts: Some(multipart_parts),
-                session: None,
                 body_stream: stream,
+                ..request
             },
             pump,
         ))

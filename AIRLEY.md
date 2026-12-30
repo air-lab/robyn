@@ -83,6 +83,13 @@ rest of the body until its end, 5 s without data, or 30 s in all, and closes. Cl
 connection and erase the answer before the client reads it (RFC 9112, section 9.6). A `Response` whose headers say
 `Connection: close` closes the connection too.
 
+**Hooks of a refusal.** A request with an unknown method (405) and one with a refused body (400, 408, 413, 503) reach
+no handler and no `before_request` hook, but their answer passes the global `after_request` hooks and gets the global
+response headers, so it is counted like any other. The hooks see a request with its method, URL, query, headers and
+address and an empty body; what a `before_request` hook would have prepared is not there. Hooks with a path do not
+run. When a hook fails, the refusal goes out as the hook before it left it, with its status, and the log has one
+entry.
+
 **Streamed bodies.** A POST, PUT or PATCH route registered with
 `body_stream=BodyStreamPolicy(max_bytes=..., max_concurrent=...)` reads `request.body_stream`: `await read()` for a raw
 body or the current part, `await next_part()` for the next `BodyPart` (`name`, `filename`, `content_type`).

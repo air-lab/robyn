@@ -602,13 +602,23 @@ async fn index(
     req: HttpRequest,
     body_limits: &BodyLimits,
 ) -> ResponseType {
-    if !HttpMethod::is_supported(req.method()) {
-        return ResponseType::Standard(Response::method_not_allowed(None));
-    }
+    let refuse = |mut response: Response| {
+        let is_excluded = excluded_response_headers_paths
+            .get_ref()
+            .as_ref()
+            .is_some_and(|paths| paths.iter().any(|path| path == req.path()));
 
-    let http_method = match HttpMethod::from_actix_method(req.method()) {
-        Ok(method) => method,
-        Err(_) => return ResponseType::Standard(Response::method_not_allowed(None)),
+        if !is_excluded {
+            response.headers.set_missing(&global_response_headers);
+        }
+
+        let hooks = middleware_router.get_global_middlewares(&MiddlewareType::AfterRequest);
+
+        hooks_of_refusal(&req, &global_request_headers, hooks, response)
+    };
+
+    let Ok(http_method) = HttpMethod::from_actix_method(req.method()) else {
+        return ResponseType::Standard(refuse(Response::method_not_allowed(None)).await);
     };
 
     // The route decides before the body is read whether its body streams (`BodyStreamPolicy`).
@@ -646,22 +656,11 @@ async fn index(
         Err(e) => {
             // A refused body is the client's error: keep it out of the error log so an
             // oversized-body flood cannot also flood the log.
-            if let Some(mut response) = request_body_error_response(&e) {
+            if let Some(response) = request_body_error_response(&e) {
                 debug!("Refused request body for `{}`: {}", req.path(), e);
 
-                let is_excluded = excluded_response_headers_paths
-                    .get_ref()
-                    .as_ref()
-                    .is_some_and(|paths| paths.iter().any(|path| path == req.path()));
-
-                if !is_excluded {
-                    response.headers.set_missing(&global_response_headers);
-                }
-
-                return ResponseType::Refused(RefusedResponse {
-                    response,
-                    rest: body,
-                });
+                // A hook may have made a new response, so the connection is told to close after them.
+                return close_unread_body(ResponseType::Standard(refuse(response).await), &body);
             }
 
             error!("Failed to parse request for `{}`: {}", req.path(), e);
@@ -833,29 +832,11 @@ async fn index(
             let hooks = global_after
                 .iter()
                 .chain(route_hooks.iter().flatten().map(Arc::as_ref));
-            let handed = Python::attach(|py| standard.into_pyobject(py).map(Bound::unbind));
-            let outcome = match handed {
-                Ok(standard) => {
-                    let mut after = AfterRequest {
-                        request: &request,
-                        response: standard,
-                    };
-                    let ran = run_hooks(hooks, &request_context, &mut after).await;
 
-                    // The response as the last good hook left it: the answer, or the headers of the 500.
-                    let last = Python::attach(|py| after.response.extract::<Response>(py));
-
-                    match ran {
-                        Ok(()) => last.map_err(|e| (e, None)),
-                        Err(e) => Err((e, last.ok().map(|response| response.headers))),
-                    }
-                }
-                Err(e) => Err((e, None)),
-            };
-
-            response = match outcome {
+            response = match run_after_hooks(hooks, &request, &request_context, standard).await {
                 Ok(response) => ResponseType::Standard(response),
-                Err((e, headers)) => {
+                Err((e, last)) => {
+                    let headers = last.map(|response| response.headers);
                     error!(
                         "Error executing after middleware for `{}`: {}",
                         path,
@@ -874,6 +855,58 @@ async fn index(
     drop(held_slot);
 
     finish(response, body_complete, &body)
+}
+
+/// Run `after_request` hooks. An error comes with the response as the last good hook left it.
+async fn run_after_hooks<'a>(
+    hooks: impl Iterator<Item = &'a FunctionInfo>,
+    request: &Py<PyRequest>,
+    context: &Py<PyAny>,
+    response: Response,
+) -> Result<Response, (PyErr, Option<Response>)> {
+    let response = Python::attach(|py| response.into_pyobject(py).map(Bound::unbind))
+        .map_err(|e| (e, None))?;
+    let mut after = AfterRequest { request, response };
+    let ran = run_hooks(hooks, context, &mut after).await;
+    let last = Python::attach(|py| after.response.extract::<Response>(py));
+
+    match ran {
+        Ok(()) => last.map_err(|e| (e, None)),
+        Err(e) => Err((e, last.ok())),
+    }
+}
+
+/// Give a refusal to the global `after_request` hooks, so that it is counted and carries the headers of every answer. They
+/// see the head of the request only, and no hook ran before them. A hook that fails leaves the refusal as it was.
+async fn hooks_of_refusal(
+    req: &HttpRequest,
+    global_request_headers: &Headers,
+    hooks: Arc<Vec<FunctionInfo>>,
+    response: Response,
+) -> Response {
+    if hooks.is_empty() {
+        return response;
+    }
+
+    let refusal = response.clone();
+    let request = Request::without_body(req, global_request_headers);
+    let prepared = Python::attach(|py| -> PyResult<_> {
+        Ok((crate::asyncio::new_context(py)?, request.into_python(py)?))
+    });
+    let outcome = match prepared {
+        Ok((context, request)) => run_after_hooks(hooks.iter(), &request, &context, response).await,
+        Err(e) => Err((e, None)),
+    };
+
+    outcome.unwrap_or_else(|(e, last)| {
+        error!(
+            "Error executing after middleware for `{}`: {}",
+            req.path(),
+            get_traceback(&e)
+        );
+
+        last.unwrap_or(refusal)
+    })
 }
 
 /// Give the shared request the parameters of the route it matched; `None` leaves them as they are.
