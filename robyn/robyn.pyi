@@ -8,7 +8,7 @@ def get_version() -> str:
     pass
 
 class SocketHeld:
-    def __init__(self, url: str, port: int):
+    def __init__(self, url: str, port: int, send_timeout: int = 0):
         pass
     def try_clone(self) -> SocketHeld:
         pass

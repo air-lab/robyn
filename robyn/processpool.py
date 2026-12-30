@@ -70,8 +70,9 @@ def run_processes(
     open_browser: bool,
     client_timeout: int = 30,
     keep_alive_timeout: int = 20,
+    send_timeout: int = 120,
 ) -> list[Process]:
-    socket = SocketHeld(url, port)
+    socket = SocketHeld(url, port, send_timeout)
 
     process_pool = init_processpool(
         directories,

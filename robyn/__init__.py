@@ -982,6 +982,7 @@ class Robyn(BaseRobyn):
         _check_port: bool = True,
         client_timeout: int = 30,
         keep_alive_timeout: int = 20,
+        send_timeout: int = 120,
     ):
         """
         Starts the server
@@ -991,12 +992,14 @@ class Robyn(BaseRobyn):
         :param _check_port bool: represents if the port should be checked if it is already in use
         :param client_timeout int: seconds a client may take to send the request head, and seconds in which a buffered body must bring 64 KiB more or its end; 0 waits without limit (default: 30)
         :param keep_alive_timeout int: timeout for keep-alive connections in seconds (default: 20)
+        :param send_timeout int: seconds after which a client that takes nothing of an answer is disconnected; 0 waits without limit (default: 120)
         """
 
         host = os.getenv("ROBYN_HOST", host)
         port = int(os.getenv("ROBYN_PORT", port))
         client_timeout = int(os.getenv("ROBYN_CLIENT_TIMEOUT", client_timeout))
         keep_alive_timeout = int(os.getenv("ROBYN_KEEP_ALIVE_TIMEOUT", keep_alive_timeout))
+        send_timeout = int(os.getenv("ROBYN_SEND_TIMEOUT", send_timeout))
         open_browser = bool(os.getenv("ROBYN_BROWSER_OPEN", self.config.open_browser))
 
         if _check_port:
@@ -1036,6 +1039,7 @@ class Robyn(BaseRobyn):
             open_browser,
             client_timeout,
             keep_alive_timeout,
+            send_timeout,
         )
 
 

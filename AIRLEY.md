@@ -62,6 +62,13 @@ count is of bytes on the wire: a process holds more while Python copies a body, 
 answers 408 `REQUEST_BODY_TIMEOUT`. `app.start(client_timeout=...)` also bounds the request head. `keep_alive_timeout`
 stays unused: closing an idle connection that a proxy is about to reuse would answer some requests with 502.
 
+**A client that does not read.** A client that takes nothing of its answer for `ROBYN_SEND_TIMEOUT` seconds, or
+`app.start(send_timeout=...)`, is disconnected, and its generator is closed as for any client that left; 120 s by
+default, 0 turns it off. It is the `TCP_USER_TIMEOUT` of the listening socket, so it also ends a connection whose
+client vanished without a word while something was on its way to it. It works on Linux only. A slow client keeps its
+connection, but its kernel says that there is room again only after a part of its buffer was read: in a test, 192 KiB
+per timeout were enough with a default buffer and 96 KiB were not. With 120 s that is about 1.6 KiB/s.
+
 **No body.** A request without `Content-Length` and `Transfer-Encoding` has no body, and nothing is read for it. actix makes a
 body of all that follows a WebSocket handshake or a `CONNECT`, so on an ordinary route such a request was answered only at
 the client timeout, with 408.
