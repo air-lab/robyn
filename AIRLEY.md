@@ -90,11 +90,11 @@ body or the current part, `await next_part()` for the next `BodyPart` (`name`, `
 ## Hooks and handlers
 
 The request becomes a Python object once, and every hook and the handler get that object; the response does the same
-for the `after_request` hooks. What a phase changes is visible to the later ones. `request.query_params` is one object too: reading
-it once copied all parameters, so a change was lost and a loop over 8,000 of them took 3.5 s. A hook may still return another
-request, or any object with the attributes of one. The body of a response becomes a
-`str` or `bytes` only when a hook reads `response.description`. Sync hooks in a row run under one GIL acquisition. `Headers` holds a
-map of two shards instead of four per CPU core.
+for the `after_request` hooks. What a phase changes is visible to the later ones. `request.query_params` is one object
+too: reading it once copied all parameters, so a change was lost and a loop over 8,000 of them took 3.5 s. A hook may
+still return another request, or any object with the attributes of one. The body of a response becomes a `str` or
+`bytes` only when a hook reads `response.description`. Sync hooks in a row run under one GIL acquisition. `Headers`
+holds a map of two shards instead of four per CPU core.
 
 A server thread keeps one Python thread state for its whole life. A thread-local of Python code therefore outlives the
 request, as on any Python thread; a context variable does not, because each request runs in its own `contextvars.Context`.
@@ -117,10 +117,11 @@ thread. Before, each held one, and actix gives a worker 512 threads divided by t
 - The generator may be 16 chunks ahead of its client, then it waits.
 - All steps share one task and one context, so `asyncio.timeout` and context variables work across a `yield`.
 - A sync generator still blocks a thread while it works.
-- A waiting stream looks at its socket once a second and ends when the client has closed its side, as nginx, Go and Node
-  do. An abandoned stream cancels the task and closes the generator on its own loop. Ordinary requests keep the actix
-  behaviour, so their `after_request` hooks run. A client that leaves while the generator already cleans up does not
-  cancel the cleanup.
+- A waiting stream looks at its socket once a second and ends when the client has closed its side, as nginx, Go and
+  Node do. An abandoned stream cancels the task and closes the generator on its own loop. Ordinary requests keep the
+  actix behaviour, so their `after_request` hooks run. Only a connection that was reset ends its request at once: the
+  handler still runs to its end, the hooks after it do not, and a stream it returns never starts. A client that leaves
+  while the generator already cleans up does not cancel the cleanup.
 - `aiter(response.content)` returns the async generator behind a `StreamingResponse`. A wrapper around a stream must stay
   async: a synchronous one puts the stream back on a thread.
 
