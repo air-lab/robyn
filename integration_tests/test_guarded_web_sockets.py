@@ -120,3 +120,18 @@ def test_a_client_that_leaves_ends_the_wait(client, state):
         time.sleep(0.05)
 
     assert "ended" in state()
+
+
+def test_a_guard_that_takes_too_long_is_cancelled(port):
+    """The client got its 503 after five seconds, and the guard went on without an end: whoever made it slow could pile
+    up as many as it liked."""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as client:
+        client.sendall(
+            b"GET /guarded HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+            b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            b"Sec-WebSocket-Protocol: test.v1\r\nAuthorization: slow\r\nDPoP: proof\r\n\r\n"
+        )
+        assert client.recv(4096).startswith(b"HTTP/1.1 503 ")
+
+    guards = requests.get(f"http://127.0.0.1:{port}/seen", timeout=5).json()
+    assert (guards["guards"], guards["guards_cancelled"]) == (1, 1)

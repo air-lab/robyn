@@ -11,6 +11,9 @@ from robyn.robyn import FunctionInfo, QueryParams, WebSocketConnector
 
 _logger = logging.getLogger(__name__)
 
+# The client gets 503 when the guard of a route takes longer.
+_GUARD_TIMEOUT_SECONDS = 5
+
 
 class WebSocketDisconnect(Exception):
     """Exception raised when a WebSocket connection is disconnected."""
@@ -151,6 +154,11 @@ def create_websocket_decorator(app_instance):
                 raise ValueError("A guarded WebSocket needs an async guard and a subprotocol")
             if not subprotocol.isascii() or any(not (c.isalnum() or c in "._-") for c in subprotocol):
                 raise ValueError("Invalid WebSocket subprotocol")
+
+        async def bounded_guard(authorization, proof):
+            """Ask the guard, and cancel it when it takes too long. The server cannot: it only stops waiting for it."""
+            async with asyncio.timeout(_GUARD_TIMEOUT_SECONDS):
+                return await upgrade_guard(authorization, proof)
 
         def decorator(handler):
             _on_connect_fn = None
@@ -313,7 +321,7 @@ def create_websocket_decorator(app_instance):
                 True,  # is_async
                 len(connect_params),
                 connect_params,
-                {"upgrade_guard": (subprotocol, upgrade_guard)} if upgrade_guard is not None else {},
+                {"upgrade_guard": (subprotocol, bounded_guard)} if upgrade_guard is not None else {},
             )
 
             # Message handler FunctionInfo (dummy, won't be called in channel mode)

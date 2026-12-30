@@ -213,11 +213,12 @@ the clients of a route share a registry. The Python API is the one of Robyn 0.88
 - On an ordinary route, sending puts a message into the client's queue at once, and the queue has no limit; a text of
   `Connection closed` closes nothing.
 
-**Guarded routes.** `Robyn.websocket` takes an optional `upgrade_guard` and `subprotocol`. The async guard receives the
-`Authorization` and `DPoP` fields before the upgrade and returns an HTTP status and an opaque identity; only 101 with a
-valid identity upgrades. The handler reads it from `upgrade_identity`. A guarded connection accepts complete text frames
-up to 256 KiB, else it closes with 1003 or 1009. While eight messages wait for the handler, the server reads no more from
-the client, so TCP holds it back and memory stays bounded; pings wait as well.
+**Guarded routes.** `Robyn.websocket` takes an optional `upgrade_guard` and `subprotocol`. The async guard receives
+the `Authorization` and `DPoP` fields before the upgrade and returns an HTTP status and an opaque identity; only 101
+with a valid identity upgrades. A guard that takes longer than 5 s is cancelled, and the client gets 503. The handler
+reads it from `upgrade_identity`. A guarded connection accepts complete text frames up to 256 KiB, else it closes with
+1003 or 1009. While eight messages wait for the handler, the server reads no more from the client, so TCP holds it
+back and memory stays bounded; pings wait as well.
 
 **Sending on a guarded route.** At most 1 MiB waits for one client. `send_text`, `send_bytes`, `send_json` and
 `broadcast` wait until there is room, and a message larger than 1 MiB goes out alone. The message is queued in the

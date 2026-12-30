@@ -5,6 +5,9 @@ use pyo3::prelude::*;
 use pyo3_async_runtimes::TaskLocals;
 use std::time::Duration;
 
+/// `robyn.ws` ends a guard after 5 s. This is for an event loop that does not even get to that.
+const LOOP_TIMEOUT: Duration = Duration::from_secs(6);
+
 pub(super) struct Permit {
     pub protocol: String,
     pub identity: String,
@@ -64,7 +67,7 @@ pub(super) async fn authorize(
         pyo3_async_runtimes::into_future_with_locals(locals, result)
     })
     .map_err(|_| reject(StatusCode::SERVICE_UNAVAILABLE))?;
-    let reply = tokio::time::timeout(Duration::from_secs(5), future)
+    let reply = tokio::time::timeout(LOOP_TIMEOUT, future)
         .await
         .ok()
         .and_then(Result::ok)
