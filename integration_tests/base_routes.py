@@ -291,6 +291,23 @@ async def async_middlewares(request: Request):
     return "async middlewares"
 
 
+@app.get("/stream-headers/:kind")
+def stream_headers(request: Request):
+    async def content():
+        yield "x"
+
+    given = {
+        "events": ({}, "text/event-stream"),
+        "own-events": ({"Cache-Control": "private, no-store"}, "text/event-stream"),
+        "file": ({}, "image/png"),
+        "cached-file": ({"Cache-Control": "private, max-age=3600", "X-Accel-Buffering": "yes"}, "image/png"),
+        "expiring-file": ({"Expires": "Thu, 01 Jan 2032 00:00:00 GMT"}, "image/png"),
+    }
+    headers, media_type = given[request.path_params["kind"]]
+
+    return StreamingResponse(content(), headers=Headers({"Content-Type": media_type, **headers}), media_type=media_type)
+
+
 SHARED_HEADERS = Headers({"X-Common": "1"})
 
 

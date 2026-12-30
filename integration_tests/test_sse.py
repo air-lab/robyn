@@ -1,3 +1,4 @@
+import http.client
 import json
 
 import pytest
@@ -441,3 +442,28 @@ def test_sse_message_optimization():
     expected_parts = ["event: test\n", "id: 1\n", "retry: 1000\n", "data: Test\n", "\n"]
     for part in expected_parts:
         assert part in result
+
+
+STRICT = {"cache-control": "no-cache, no-store, must-revalidate", "pragma": "no-cache", "expires": "0"}
+
+
+@pytest.mark.parametrize(
+    "kind, expected",
+    [
+        ("events", STRICT | {"x-accel-buffering": "no"}),
+        ("own-events", {"cache-control": "private, no-store", "x-accel-buffering": "no"}),
+        ("file", STRICT | {"x-accel-buffering": "no"}),
+        ("cached-file", {"cache-control": "private, max-age=3600", "x-accel-buffering": "yes"}),
+        ("expiring-file", STRICT | {"expires": "Thu, 01 Jan 2032 00:00:00 GMT", "x-accel-buffering": "no"}),
+    ],
+)
+def test_a_stream_keeps_the_cache_headers_of_the_application(session, kind, expected):
+    """Every stream said `no-store` a second time, so no browser kept a streamed file that the application let it keep."""
+    connection = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
+    connection.request("GET", f"/stream-headers/{kind}")
+    headers = [(name.lower(), value) for name, value in connection.getresponse().getheaders()]
+    connection.close()
+
+    names = [name for name, _ in headers]
+    assert len(names) == len(set(names))
+    assert {name: value for name, value in headers if name in [*STRICT, "x-accel-buffering"]} == expected

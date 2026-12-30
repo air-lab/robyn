@@ -229,6 +229,13 @@ impl Headers {
         }
     }
 
+    /// Set a header, given in lower case, unless it is there.
+    pub fn set_default(&mut self, key: &str, value: &str) {
+        self.headers
+            .entry(key.to_string())
+            .or_insert_with(|| vec![value.to_string()]);
+    }
+
     /// Merge headers from `headers` into `self`, but only for keys not already present.
     /// This gives middleware-set headers precedence over global defaults,
     /// preventing duplicate `Access-Control-Allow-Origin` (and similar) violations.

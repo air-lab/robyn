@@ -218,6 +218,17 @@ impl Responder for StreamingResponse {
             StatusCode::from_u16(self.status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         );
 
+        // nginx must not collect a stream before it passes it on.
+        self.headers.set_default("x-accel-buffering", "no");
+
+        // No cache may keep a stream, unless the application says what caches may do.
+        if !self.headers.headers.contains_key("cache-control") {
+            self.headers
+                .set_default("cache-control", "no-cache, no-store, must-revalidate");
+            self.headers.set_default("pragma", "no-cache");
+            self.headers.set_default("expires", "0");
+        }
+
         apply_hashmap_headers(&mut response_builder, &self.headers);
 
         // A stream that answers a request whose body stays unread must close after it, like a
@@ -231,13 +242,6 @@ impl Responder for StreamingResponse {
         } else {
             response_builder.append_header(("Connection", "keep-alive"));
         }
-
-        // Optimized headers for SSE streaming
-        response_builder
-            .append_header(("X-Accel-Buffering", "no")) // Disable nginx buffering
-            .append_header(("Cache-Control", "no-cache, no-store, must-revalidate"))
-            .append_header(("Pragma", "no-cache"))
-            .append_header(("Expires", "0"));
 
         // The generator may keep the request to its last event, so the body stays charged until then.
         self.content.body_share = req.extensions_mut().remove::<BodyShare>();
@@ -560,7 +564,6 @@ impl PyStreamingResponse {
             let mut headers = Headers::new(None);
             if media_type == "text/event-stream" {
                 headers.set("Content-Type".to_string(), "text/event-stream".to_string());
-                headers.set("Cache-Control".to_string(), "no-cache".to_string());
                 headers.set("Connection".to_string(), "keep-alive".to_string());
             } else {
                 // For non-SSE streaming responses, still set appropriate headers
@@ -767,9 +770,6 @@ impl FromPyObject<'_, '_> for StreamingResponse {
 
         if media_type == "text/event-stream" {
             headers.set("Content-Type".to_string(), "text/event-stream".to_string());
-            if headers.get("Cache-Control".to_string()).is_none() {
-                headers.set("Cache-Control".to_string(), "no-cache".to_string());
-            }
             if headers.get("Connection".to_string()).is_none() {
                 headers.set("Connection".to_string(), "keep-alive".to_string());
             }

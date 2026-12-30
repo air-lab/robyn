@@ -181,8 +181,11 @@ thread. Before, each held one, and actix gives a worker 512 threads divided by t
   `aclose()` alone runs none of the cleanup of a generator that never started, so an application would need a second
   way to give back what it took for the stream. A generator that ends before it waits or yields has its first wait in
   the cleanup itself, and it is that one which is cancelled.
-- `aiter(response.content)` returns the async generator behind a `StreamingResponse`. A wrapper around a stream must stay
-  async: a synchronous one puts the stream back on a thread.
+- `aiter(response.content)` returns the async generator behind a `StreamingResponse`. A wrapper around a stream must
+  stay async: a synchronous one puts the stream back on a thread.
+- A stream gets `Cache-Control: no-cache, no-store, must-revalidate`, `Pragma: no-cache` and `Expires: 0` only when
+  neither the application nor its global response headers set a `Cache-Control`, and `X-Accel-Buffering: no` unless it
+  is set. No header is sent twice. Robyn 0.88.0 added all of them to every stream, so no browser kept a streamed file.
 
 Measured 2026-12-25, one process: 20 streams with 400 events each went from 18,000 to 412,000 events/s, and from 86 to
 5 us of CPU per event. Of 40 streams that wait at once, 20 got their first event before and 40 after.
