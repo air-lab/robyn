@@ -1,4 +1,3 @@
-use log::debug;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use std::collections::HashMap;
@@ -20,9 +19,7 @@ impl QueryParams {
     }
 
     pub fn set(&mut self, key: String, value: String) {
-        debug!("Setting key: {} to value: {}", key, value);
         self.queries.entry(key).or_default().push(value);
-        debug!("Multimap: {:?}", self.queries);
     }
 
     pub fn get(&self, key: String, default: Option<String>) -> Option<String> {
@@ -139,5 +136,41 @@ impl QueryParams {
 
     pub fn get_mut(&mut self, key: &str) -> Option<&Vec<String>> {
         self.queries.get(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RECORDS: AtomicUsize = AtomicUsize::new(0);
+
+    struct CountRecords;
+
+    impl log::Log for CountRecords {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            if record.target().contains("multimap") {
+                RECORDS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// A client chooses the query, so its parameters must not reach the log: they hold secrets, and
+    /// logging the whole map for each of them wrote a gigabyte for one 32 KB request.
+    #[test]
+    fn a_query_is_not_logged() {
+        log::set_logger(&CountRecords).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+
+        QueryParams::new().set("token".to_string(), "secret".to_string());
+
+        assert_eq!(RECORDS.load(Ordering::Relaxed), 0);
     }
 }

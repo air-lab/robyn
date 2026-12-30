@@ -40,6 +40,11 @@ source calls neither. The branch uses pyo3 and pyo3-async-runtimes 0.30 and pyth
 - The module still declares that it needs the GIL (`gil_used = true`), as it did by default until pyo3 0.28. Its code
   was never checked for a Python without the GIL.
 
+## Queries
+
+`QueryParams` writes nothing to the log. Robyn 0.88.0 logged the whole map again for every parameter at debug level, so one
+GET with a 32 KB query kept the server busy for 5 s and wrote more than a gigabyte, with every secret in the query.
+
 ## Request bodies
 
 **Size.** `ROBYN_MAX_PAYLOAD_SIZE` applies to every body, plain and multipart. A declared `Content-Length` over it
