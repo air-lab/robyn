@@ -104,6 +104,11 @@ still return another request, or any object with the attributes of one. The body
 `bytes` only when a hook reads `response.description`. Sync hooks in a row run under one GIL acquisition. `Headers`
 holds a map of two shards instead of four per CPU core.
 
+`Request.body_bytes`, read-only, gives the bytes of the body as they were sent; give this one to a JSON parser.
+`Request.body` is the same `str` or `bytes` as in Robyn 0.88.0, but the text is made when it is read first, on the
+event loop, and takes the place of the bytes. Reading `body` first and `body_bytes` after it therefore costs both
+ways. What a hook writes to `body` shows in both.
+
 A hook with a path runs for every HTTP method, and on a `SubRouter` its path is relative to the prefix, as the path of
 a route is; Robyn 0.88.0 ran it for GET only and ignored the prefix, so a guard on a path let the other requests pass.
 Every hook whose path matches runs: the global ones first, then those with a path, in the order they were added. A
@@ -120,6 +125,17 @@ Measured 2026-12-24 with eight hooks, 16 connections, one process, on a 48-core 
 | GET, requests/s | 5,100 | 24,900 |
 | GET, CPU per request | 214 us | 53 us |
 | Another request's longest wait during ten 24 MiB bodies | 675 ms | 91 ms |
+
+Measured 2026-12-30, one process on two cores, CPU per POST of a JSON body that the handler parses:
+
+| Body | `body` before | `body` now | `body_bytes` | 404 before | 404 now |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 KiB | 35 us | 36 us | 35 us | 13 us | 13 us |
+| 100 KiB, ASCII | 97 us | 135 us | 92 us | 36 us | 29 us |
+| 100 KiB, Russian | 261 us | 314 us | 128 us | 125 us | 27 us |
+| 1 MiB, ASCII and one emoji | 3,650 us | 3,670 us | 770 us | 530 us | 190 us |
+
+A request at work with the last of these bodies holds 6 MiB when it read `body` and 2 MiB when it read `body_bytes`.
 
 **A client that leaves early.** A request runs to its end whether its client waits or not, and the `after_request`
 hooks run once, with the answer of the handler. actix drops a request whose connection was reset; the rest of it then

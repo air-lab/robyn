@@ -1,3 +1,5 @@
+import pytest
+
 from robyn.robyn import Headers, QueryParams, Request, Url
 
 
@@ -42,6 +44,29 @@ def test_request_json_accepts_bytes_body():
     )
 
     assert request.json() == {"hello": "world", "count": 1}
+
+
+def test_the_raw_body_follows_the_body():
+    request = Request(
+        query_params=QueryParams(),
+        headers=Headers({}),
+        path_params={},
+        body="жé",
+        method="POST",
+        url=Url(scheme="https", host="localhost", path="/user"),
+        ip_addr=None,
+        identity=None,
+        form_data={},
+        files={},
+    )
+
+    assert (request.body, request.body_bytes) == ("жé", "жé".encode())
+
+    request.body = b"\xff"
+    assert (request.body, request.body_bytes) == (b"\xff", b"\xff")
+
+    with pytest.raises(AttributeError):
+        request.body_bytes = b"read-only"
 
 
 def test_query_params_belong_to_the_request():

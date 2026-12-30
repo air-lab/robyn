@@ -337,7 +337,8 @@ class Router(BaseRouter):
                 "query_params": request.query_params,
                 "headers": request.headers,
                 "path_params": request.path_params,
-                "body": request.body,
+                # Read only for a handler that asks: it decodes the whole body.
+                "body": request.body if "body" in handler_params else None,
                 "method": request.method,
                 "url": request.url,
                 "ip_addr": request.ip_addr,

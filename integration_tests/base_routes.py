@@ -291,6 +291,27 @@ async def async_middlewares(request: Request):
     return "async middlewares"
 
 
+@app.post("/raw-body/:order")
+def raw_body(request: Request):
+    """Show the body as text and as bytes, in the order asked for."""
+    order = request.path_params["order"]
+    shown = {}
+
+    if order == "replaced":
+        request.body = "новое"
+
+    for name in ["body", "body_bytes", "body"] if order != "bytes-first" else ["body_bytes", "body", "body_bytes"]:
+        value = getattr(request, name)
+        shown[name] = [type(value).__name__, value.hex() if isinstance(value, bytes) else value]
+
+    return shown
+
+
+@app.post("/raw-body-as-json")
+def raw_body_as_json(request: Request):
+    return {"json": request.json()}
+
+
 @app.get("/middlewares/body/:kind")
 def middleware_body(request: Request):
     return Response(200, Headers({}), {"text": "жé😀", "binary": b"\xff\x00", "empty": ""}[request.path_params["kind"]])

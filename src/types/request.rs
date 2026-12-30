@@ -10,6 +10,7 @@ use actix_web::{
 };
 use futures_util::StreamExt as _;
 use log::warn;
+use parking_lot::Mutex;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use pyo3::{exceptions::PyValueError, prelude::*, IntoPyObject};
 use serde_json::Value;
@@ -343,18 +344,11 @@ impl Request {
     /// Build the one Python object that every hook and the handler of the request share. Each buffer
     /// is freed as soon as Python holds its copy, so a large body is in memory twice for a moment only.
     pub fn into_python(self, py: Python<'_>) -> PyResult<Py<PyRequest>> {
+        let body = Body::Raw(PyBytes::new(py, &self.body).unbind());
+        drop(self.body);
+
         let headers: Py<Headers> = self.headers.into_pyobject(py)?.extract()?;
         let path_params = self.path_params.into_pyobject(py)?.extract()?;
-
-        let body = if self.body.is_empty() {
-            PyString::new(py, "").into_any()
-        } else {
-            match std::str::from_utf8(&self.body) {
-                Ok(s) => PyString::new(py, s).into_any(),
-                Err(_) => PyBytes::new(py, &self.body).into_any(),
-            }
-        };
-        drop(self.body);
 
         let form_data: Py<PyDict> = match self.form_data {
             Some(data) if !data.is_empty() => {
@@ -396,7 +390,7 @@ impl Request {
             query_params: Py::new(py, self.query_params)?,
             path_params,
             headers,
-            body: body.into(),
+            body: Mutex::new(body),
             method: self.method,
             url: self.url,
             ip_addr: self.ip_addr,
@@ -575,8 +569,44 @@ impl Request {
     }
 }
 
+/// The body of a Python request: its bytes, until `Request.body` is read. The text made of them takes their place, so a
+/// large body is not held twice, and gives them back when they are asked for after that.
+enum Body {
+    Raw(Py<PyBytes>),
+    /// `Request.body`, or what a hook put there.
+    Shown(Py<PyAny>),
+}
+
+impl Body {
+    /// `str` for valid UTF-8, else the bytes.
+    fn show(&mut self, py: Python<'_>) -> Py<PyAny> {
+        let raw = match self {
+            Self::Shown(shown) => return shown.clone_ref(py),
+            Self::Raw(raw) => raw,
+        };
+        let shown = match std::str::from_utf8(raw.as_bytes(py)) {
+            Ok(text) => PyString::new(py, text).into_any().unbind(),
+            Err(_) => raw.clone_ref(py).into_any(),
+        };
+
+        *self = Self::Shown(shown.clone_ref(py));
+        shown
+    }
+
+    fn raw(&self, py: Python<'_>) -> PyResult<Py<PyBytes>> {
+        let shown = match self {
+            Self::Raw(raw) => return Ok(raw.clone_ref(py)),
+            Self::Shown(shown) => shown,
+        };
+
+        match shown.cast_bound::<PyString>(py) {
+            Ok(text) => Ok(PyBytes::new(py, text.to_str()?.as_bytes()).unbind()),
+            Err(_) => Ok(shown.extract(py)?),
+        }
+    }
+}
+
 #[pyclass(name = "Request")]
-#[derive(Clone)]
 pub struct PyRequest {
     /// Shared, as the headers are: a getter of a Rust value would copy all parameters on every read.
     #[pyo3(get, set)]
@@ -587,8 +617,8 @@ pub struct PyRequest {
     pub path_params: Py<PyDict>,
     #[pyo3(get, set)]
     pub identity: Option<Identity>,
-    #[pyo3(get)]
-    pub body: Py<PyAny>,
+    /// Never locked across a call into Python code, so its holder cannot wait for the GIL.
+    body: Mutex<Body>,
     #[pyo3(get)]
     pub method: String,
     #[pyo3(get)]
@@ -633,7 +663,7 @@ impl PyRequest {
             headers,
             path_params,
             identity,
-            body,
+            body: Mutex::new(Body::Shown(body)),
             method,
             url,
             form_data,
@@ -645,20 +675,36 @@ impl PyRequest {
         }
     }
 
+    #[getter]
+    pub fn get_body(&self, py: Python) -> Py<PyAny> {
+        self.body.lock().show(py)
+    }
+
     #[setter]
     pub fn set_body(&mut self, py: Python, body: Py<PyAny>) -> PyResult<()> {
         check_body_type(py, &body)?;
-        self.body = body;
+        *self.body.get_mut() = Body::Shown(body);
         Ok(())
     }
 
+    /// The bytes of the body, without decoding them.
+    #[getter]
+    pub fn get_body_bytes(&self, py: Python) -> PyResult<Py<PyBytes>> {
+        self.body.lock().raw(py)
+    }
+
     pub fn json(&self, py: Python) -> PyResult<Py<PyAny>> {
-        let parsed: Value = if let Ok(python_string) = self.body.cast_bound::<PyString>(py) {
-            serde_json::from_str(python_string.extract()?)
-        } else if let Ok(python_bytes) = self.body.cast_bound::<PyBytes>(py) {
-            serde_json::from_slice(python_bytes.as_bytes())
-        } else {
-            return Err(PyValueError::new_err("Invalid JSON body"));
+        let parsed: Value = match &*self.body.lock() {
+            Body::Raw(raw) => serde_json::from_slice(raw.as_bytes(py)),
+            Body::Shown(shown) => {
+                if let Ok(text) = shown.cast_bound::<PyString>(py) {
+                    serde_json::from_str(text.to_str()?)
+                } else if let Ok(bytes) = shown.cast_bound::<PyBytes>(py) {
+                    serde_json::from_slice(bytes.as_bytes())
+                } else {
+                    return Err(PyValueError::new_err("Invalid JSON body"));
+                }
+            }
         }
         .map_err(|e| PyValueError::new_err(format!("Invalid JSON: {}", e)))?;
 

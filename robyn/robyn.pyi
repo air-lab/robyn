@@ -487,6 +487,7 @@ class Request:
         headers Headers: The headers of the request. e.g. Headers({"Content-Type": "application/json"})
         path_params (dict[str, str]): The parameters of the request. e.g. /user/:id -> {"id": "123"}
         body (str | bytes): The body of the request. If the request is a JSON, it will be a dict.
+        body_bytes (bytes): The body as it was sent. Reading it decodes nothing, so give this one to a JSON parser.
         method (str): The method of the request. e.g. GET, POST, PUT etc.
         url (Url): The url of the request. e.g. https://localhost/user
         form_data (dict[str, str]): The form data of the request. e.g. {"name": "John"}
@@ -505,6 +506,8 @@ class Request:
     headers: Headers
     path_params: dict[str, str]
     body: str | bytes
+    @property
+    def body_bytes(self) -> bytes: ...
     method: str
     url: Url
     form_data: dict[str, str]
