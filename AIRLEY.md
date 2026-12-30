@@ -62,6 +62,10 @@ count is of bytes on the wire: a process holds more while Python copies a body, 
 answers 408 `REQUEST_BODY_TIMEOUT`. `app.start(client_timeout=...)` also bounds the request head. `keep_alive_timeout`
 stays unused: closing an idle connection that a proxy is about to reuse would answer some requests with 502.
 
+**No body.** A request without `Content-Length` and `Transfer-Encoding` has no body, and nothing is read for it. actix makes a
+body of all that follows a WebSocket handshake or a `CONNECT`, so on an ordinary route such a request was answered only at
+the client timeout, with 408.
+
 **Multipart.** `Request.multipart_parts` is an ordered list with the field name, filename, declared content type and
 bytes of every part. `request.files` is keyed by filename and loses repeated fields, order and type. Both show the
 same bytes object.

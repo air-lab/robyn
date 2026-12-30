@@ -1,4 +1,5 @@
 import json
+import socket
 
 import pytest
 from websocket import ABNF, create_connection
@@ -117,3 +118,16 @@ def test_websocket_binary_echo(session):
         assert data == payload
     finally:
         ws.close()
+
+
+@pytest.mark.parametrize("path, status", [("/sync/str", 200), ("/no/such/route", 404)])
+def test_a_handshake_to_an_ordinary_route_is_answered(session, path, status):
+    """A handshake has no body, but everything the client sends after it counts as one: the server read it until its
+    timeout, and a client with a wrong address waited 30 seconds for a 408 instead of its 404."""
+    with socket.create_connection(("127.0.0.1", 8080), timeout=5) as client:
+        client.sendall(
+            f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode()
+        )
+
+        assert client.recv(4096).startswith(f"HTTP/1.1 {status} ".encode())

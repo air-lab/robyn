@@ -255,11 +255,11 @@ pub fn route_path(req: &HttpRequest) -> &str {
     }
 }
 
-/// Refuse a body whose declared length is over `limit` before one byte of it is read.
+/// Return the declared length, and refuse a body over `limit` before one byte of it is read.
 /// A body without `Content-Length` (chunked transfer) is bounded by `CountedPayload` instead.
-fn validate_declared_length(req: &HttpRequest, limit: usize) -> Result<(), Error> {
+fn validate_declared_length(req: &HttpRequest, limit: usize) -> Result<Option<usize>, Error> {
     let Some(value) = req.headers().get(header::CONTENT_LENGTH) else {
-        return Ok(());
+        return Ok(None);
     };
 
     let length = value
@@ -274,7 +274,7 @@ fn validate_declared_length(req: &HttpRequest, limit: usize) -> Result<(), Error
         ));
     }
 
-    Ok(())
+    Ok(Some(length))
 }
 
 /// A body over its cap is a 413, one that stalls a 408, one the shared memory has no room for a 503;
@@ -486,9 +486,10 @@ impl Request {
         headers.extend(global_headers);
 
         // A streamed body checks its declared length itself, when the handler first reads it.
-        if stream_limits.is_none() {
-            validate_declared_length(req, body_limits.max_bytes)?;
-        }
+        let declared_length = match stream_limits {
+            Some(_) => None,
+            None => validate_declared_length(req, body_limits.max_bytes)?,
+        };
 
         let mut stream = None;
         let mut pump = None;
@@ -522,6 +523,12 @@ impl Request {
             .await?;
 
             body_local
+        } else if declared_length.unwrap_or(0) == 0
+            && !req.headers().contains_key(header::TRANSFER_ENCODING)
+        {
+            // No body (RFC 9112, section 6.3). actix makes one of all that follows a WebSocket handshake or a
+            // CONNECT, so reading it here would hold the answer back until the client timeout.
+            Vec::new()
         } else {
             let mut body_local = Vec::new();
             let mut buffered = BufferedPayload::new(payload, body_limits, share);
