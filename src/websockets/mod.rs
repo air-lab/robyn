@@ -1,4 +1,5 @@
 //! WebSocket routes. One task per connection carries messages between the client and the Python handler.
+mod outbox;
 pub mod registry;
 mod upgrade;
 
@@ -6,13 +7,15 @@ use crate::executors::web_socket_executors::execute_ws_function;
 use crate::runtime;
 use crate::types::function_info::FunctionInfo;
 use crate::types::multimap::QueryParams;
+use outbox::{deliver, Outbox, Outgoing};
 use registry::WebSocketRegistry;
 
+use actix_http::body::{BodyStream, BoxBody};
 use actix_web::web::Bytes;
 use actix_web::{web, Error, HttpRequest, HttpResponse};
-use actix_ws::{CloseCode, CloseReason, Message, MessageStream, ProtocolError, Session};
+use actix_ws::{CloseCode, CloseReason, Message, MessageStream, ProtocolError};
 use bytestring::ByteString;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use once_cell::sync::OnceCell;
 use parking_lot::RwLock;
 use pyo3::exceptions::PyValueError;
@@ -90,28 +93,49 @@ pub struct WebSocketConnector {
 }
 
 impl WebSocketConnector {
-    /// Queue a message for one client of this route.
-    fn deliver(&self, recipient_id: &str, message: Message) -> PyResult<()> {
+    /// The queue of one client of this route, when it is there.
+    fn outbox_of(&self, recipient_id: &str) -> PyResult<Option<(Uuid, Outbox)>> {
         let id = Uuid::parse_str(recipient_id).map_err(|e| {
             PyValueError::new_err(format!("Invalid recipient_id '{}': {}", recipient_id, e))
         })?;
-        self.registry.send(&id, message);
 
-        Ok(())
+        Ok(self.registry.find(&id).map(|outbox| (id, outbox)))
     }
-}
 
-/// The awaitable of a message that is already queued. Awaiting it lets the event loop's other tasks run.
-fn queued(py: Python) -> PyResult<Py<PyAny>> {
-    Ok(runtime::future_into_py(py, async { Ok(()) })?.unbind())
+    /// Queue a message at once, for callers that do not wait.
+    fn push_to(&self, recipient_id: &str, message: Message) {
+        match self.outbox_of(recipient_id) {
+            Ok(Some((_, outbox))) => outbox.push(message),
+            Ok(None) => {}
+            Err(e) => log::error!("{}", e),
+        }
+    }
+
+    /// The awaitable that sends a message. On a guarded route it waits for room and sends at its end; on an ordinary
+    /// one the message is queued already, and awaiting it lets the event loop's other tasks run.
+    fn send_to(
+        &self,
+        py: Python,
+        recipients: impl IntoIterator<Item = (Uuid, Outbox)>,
+        message: impl Fn() -> Message,
+    ) -> PyResult<Py<PyAny>> {
+        let recipients = recipients.into_iter();
+
+        let awaitable = if self.upgrade_identity.is_some() {
+            deliver(py, recipients.map(|(id, outbox)| (id, outbox, message())))?
+        } else {
+            recipients.for_each(|(_, outbox)| outbox.push(message()));
+            runtime::future_into_py(py, async { Ok(()) })?
+        };
+
+        Ok(awaitable.unbind())
+    }
 }
 
 #[pymethods]
 impl WebSocketConnector {
     pub fn sync_send_to(&self, recipient_id: String, message: String) {
-        if let Err(e) = self.deliver(&recipient_id, Message::Text(message.into())) {
-            log::error!("{}", e);
-        }
+        self.push_to(&recipient_id, Message::Text(message.into()));
     }
 
     pub fn async_send_to(
@@ -120,8 +144,10 @@ impl WebSocketConnector {
         recipient_id: String,
         message: String,
     ) -> PyResult<Py<PyAny>> {
-        self.deliver(&recipient_id, Message::Text(message.into()))?;
-        queued(py)
+        let text = ByteString::from(message);
+        self.send_to(py, self.outbox_of(&recipient_id)?, || {
+            Message::Text(text.clone())
+        })
     }
 
     pub fn sync_broadcast(&self, message: String) {
@@ -130,14 +156,12 @@ impl WebSocketConnector {
     }
 
     pub fn async_broadcast(&self, py: Python, message: String) -> PyResult<Py<PyAny>> {
-        self.sync_broadcast(message);
-        queued(py)
+        let text = ByteString::from(message);
+        self.send_to(py, self.registry.all(), || Message::Text(text.clone()))
     }
 
     pub fn sync_send_bytes_to(&self, recipient_id: String, data: Vec<u8>) {
-        if let Err(e) = self.deliver(&recipient_id, Message::Binary(data.into())) {
-            log::error!("{}", e);
-        }
+        self.push_to(&recipient_id, Message::Binary(data.into()));
     }
 
     pub fn async_send_bytes_to(
@@ -146,8 +170,10 @@ impl WebSocketConnector {
         recipient_id: String,
         data: Vec<u8>,
     ) -> PyResult<Py<PyAny>> {
-        self.deliver(&recipient_id, Message::Binary(data.into()))?;
-        queued(py)
+        let bytes = Bytes::from(data);
+        self.send_to(py, self.outbox_of(&recipient_id)?, || {
+            Message::Binary(bytes.clone())
+        })
     }
 
     pub fn sync_broadcast_bytes(&self, data: Vec<u8>) {
@@ -156,8 +182,8 @@ impl WebSocketConnector {
     }
 
     pub fn async_broadcast_bytes(&self, py: Python, data: Vec<u8>) -> PyResult<Py<PyAny>> {
-        self.sync_broadcast_bytes(data);
-        queued(py)
+        let bytes = Bytes::from(data);
+        self.send_to(py, self.registry.all(), || Message::Binary(bytes.clone()))
     }
 
     /// Close the connection after the messages that are already queued.
@@ -168,10 +194,10 @@ impl WebSocketConnector {
 
         // Clients of an ordinary route have always been told in words as well.
         if self.upgrade_identity.is_none() {
-            let _ = outbox.send(Message::Text("Connection closed".into()));
+            outbox.push(Message::Text("Connection closed".into()));
         }
 
-        let _ = outbox.send(Message::Close(None));
+        outbox.push(Message::Close(None));
     }
 
     #[getter]
@@ -219,7 +245,7 @@ impl Connection {
         }
     }
 
-    async fn serve(self, session: Session, frames: MessageStream) {
+    async fn serve(self, outbox: Outbox, pongs: mpsc::Sender<Bytes>, frames: MessageStream) {
         let (sender, inbox) = if self.upgrade_identity.is_some() {
             let (tx, rx) = mpsc::channel(GUARDED_INBOX);
             (InboxSender::Guarded(tx), Inbox::Guarded(rx))
@@ -227,18 +253,16 @@ impl Connection {
             let (tx, rx) = mpsc::unbounded_channel();
             (InboxSender::Standard(tx), Inbox::Standard(rx))
         };
-        let (outbox, messages) = mpsc::unbounded_channel();
         let removed = self.registry.insert(self.id, outbox.clone());
-        actix_web::rt::spawn(write(session.clone(), messages));
 
-        // A task of its own: the connection must read and write while the handler greets the client.
+        // A task of its own: the connection must read while the handler greets the client.
         if let Some(function) = self.handlers.get("connect") {
             let greeting =
                 execute_ws_function(function, &self.task_locals, self.connector(Some(inbox)));
             let outbox = outbox.clone();
             actix_web::rt::spawn(async move {
                 if let Some(text) = greeting.await {
-                    let _ = outbox.send(Message::Text(text.into()));
+                    outbox.push(Message::Text(text.into()));
                 }
             });
         }
@@ -246,14 +270,14 @@ impl Connection {
         tokio::select! {
             // `close()` took the connection out and queued its last messages.
             _ = removed => (),
-            reason = read(frames, session, sender) => {
+            reason = read(frames, pongs, sender) => {
                 self.registry.remove(&self.id);
-                let _ = outbox.send(Message::Close(reason));
+                outbox.push(Message::Close(reason));
             }
         }
 
-        // The reader is gone, and with it its end of the inbox: a waiting `receive()` returns now. The writer
-        // goes on alone, so a client that takes its last messages slowly does not hold up the close handler.
+        // The reader is gone, and with it its end of the inbox: a waiting `receive()` returns now. The response
+        // body goes on alone, so a client that takes its last messages slowly does not hold up the close handler.
         match self.handlers.get("close") {
             Some(function) => {
                 execute_ws_function(function, &self.task_locals, self.connector(None)).await;
@@ -263,22 +287,11 @@ impl Connection {
     }
 }
 
-/// Send the queued messages in their order, up to a closing frame or until the client is gone.
-async fn write(mut session: Session, mut messages: mpsc::UnboundedReceiver<Message>) {
-    while let Some(message) = messages.recv().await {
-        let last = matches!(message, Message::Close(_));
-
-        if session.send(message).await.is_err() || last {
-            return;
-        }
-    }
-}
-
 /// Give the client's messages to the handler until the client leaves or breaks the rules of the route.
 /// Returns the reason for the closing frame that answers it.
 async fn read(
     mut frames: MessageStream,
-    mut session: Session,
+    pongs: mpsc::Sender<Bytes>,
     inbox: InboxSender,
 ) -> Option<CloseReason> {
     while let Some(frame) = frames.next().await {
@@ -287,7 +300,7 @@ async fn read(
             Ok(Message::Binary(bytes)) => WsPayload::Binary(bytes),
             // Not through the queue: this waits while the client does not read, so its pings cannot pile up here.
             Ok(Message::Ping(data)) => {
-                if session.pong(&data).await.is_err() {
+                if pongs.send(data).await.is_err() {
                     return None;
                 }
                 continue;
@@ -372,8 +385,18 @@ pub async fn start_web_socket(
     }
 
     let protocol = permit.as_ref().map(|permit| permit.protocol.as_str());
-    let (response, session, frames) =
+    let (response, _, frames) =
         actix_ws::handle_with_protocols(&req, stream, protocol.as_slice())?;
+    let (outbox, messages) = Outbox::new(permit.is_some());
+    // One pong at a time: the reader waits until it is taken, so a client's pings cannot pile up here.
+    let (pongs, waiting_pongs) = mpsc::channel(1);
+    let response = response.map_body(|_, body| {
+        BoxBody::new(BodyStream::new(Outgoing::new(
+            messages,
+            waiting_pongs,
+            body,
+        )))
+    });
     let frames = frames.max_frame_size(match permit {
         Some(_) => max_frame_size.min(GUARDED_FRAME_SIZE),
         None => max_frame_size,
@@ -386,7 +409,7 @@ pub async fn start_web_socket(
         task_locals,
         registry: registry_of(endpoint),
     };
-    actix_web::rt::spawn(connection.serve(session, frames));
+    actix_web::rt::spawn(connection.serve(outbox, pongs, frames));
 
     Ok(response)
 }

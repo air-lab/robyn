@@ -21,6 +21,20 @@ class WebSocketDisconnect(Exception):
         super().__init__(f"WebSocket disconnected with code {code}: {reason}")
 
 
+async def _send_now(delivery) -> None:
+    """Queue messages that have their room, after the event loop's other tasks had a turn.
+
+    It is the last step of the await, here and below: a send that was cancelled has queued nothing.
+    """
+    await asyncio.sleep(0)
+    delivery.send()
+
+
+async def _send_when_room(delivery) -> None:
+    """Wait until there is room for messages, then queue them."""
+    (await delivery).send()
+
+
 class WebSocketAdapter:
     """
     Modern WebSocket interface backed by Rust channels.
@@ -62,11 +76,11 @@ class WebSocketAdapter:
         return orjson.loads(await self._receive())
 
     async def send_text(self, data: str):
-        """Send text data to this WebSocket client."""
+        """Send text data to this WebSocket client. On a guarded route this waits while 1 MiB is queued for it."""
         await self._connector.async_send_to(self._connector.id, data)
 
     async def send_bytes(self, data: bytes):
-        """Send a binary frame to this WebSocket client."""
+        """Send a binary frame to this WebSocket client. On a guarded route this waits while 1 MiB is queued for it."""
         await self._connector.async_send_bytes_to(self._connector.id, data)
 
     async def send_json(self, data):

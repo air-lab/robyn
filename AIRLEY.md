@@ -144,9 +144,9 @@ Measured 2026-12-25, one process: 20 streams with 400 events each went from 18,0
 
 ## WebSockets
 
-`actix-web-actors` is deprecated, so a connection is served without actors, by `actix-ws`: one task reads the client's
-frames into the handler's inbox, one writes the queued messages, and the clients of a route share a registry. The Python
-API is the one of Robyn 0.88.0.
+`actix-web-actors` is deprecated, so a connection is served without actors, by `actix-ws`: a task reads the client's
+frames into the handler's inbox, the response body takes the queued messages when the socket has room for them, and
+the clients of a route share a registry. The Python API is the one of Robyn 0.88.0.
 
 **What a client sees.**
 
@@ -162,13 +162,21 @@ API is the one of Robyn 0.88.0.
 - `receive()` ends as soon as the client has left or `close()` was called, and then the close handler runs. In Robyn 0.88.0
   it never ended, and the close handler ran five seconds later. The close handler waits for no slow client.
 - A connection leaves nothing behind. Robyn 0.88.0 kept every one in its registry unless the server closed it.
-- Sending puts a message into the client's queue, which has no limit; a text of `Connection closed` closes nothing.
+- On an ordinary route, sending puts a message into the client's queue at once, and the queue has no limit; a text of
+  `Connection closed` closes nothing.
 
 **Guarded routes.** `Robyn.websocket` takes an optional `upgrade_guard` and `subprotocol`. The async guard receives the
 `Authorization` and `DPoP` fields before the upgrade and returns an HTTP status and an opaque identity; only 101 with a
 valid identity upgrades. The handler reads it from `upgrade_identity`. A guarded connection accepts complete text frames
 up to 256 KiB, else it closes with 1003 or 1009. While eight messages wait for the handler, the server reads no more from
 the client, so TCP holds it back and memory stays bounded; pings wait as well.
+
+**Sending on a guarded route.** At most 1 MiB waits for one client. `send_text`, `send_bytes`, `send_json` and
+`broadcast` wait until there is room, and a message larger than 1 MiB goes out alone. The message is queued in the
+last step of the `await`: one that returns has queued it, one that is cancelled, by `asyncio.timeout` for example, has
+not and takes no room. The wait ends without an error when the client leaves or `close()` is called, as a send to a
+client that has left does. Pongs go before the messages that wait. A broadcast waits for the slowest client.
+`sync_send_to` and `sync_broadcast` do not wait and are not counted.
 
 **Left as they were.** An ordinary route queues without a limit what its handler has not read, and drops fragmented
 messages. The text a close handler returns reaches nobody.
@@ -180,6 +188,9 @@ Measured 2026-12-25, one process:
 | Echo of 100 bytes, one client, messages/s | 19,563 | 22,954 |
 | Echo of 200 KiB, four clients, messages/s | 5,467 | 5,715 |
 | Memory after 14,400 short connections | 46 to 104 MiB | 46 to 48 MiB |
+
+Measured 2026-12-30, one process, a handler that sends to one client: messages of 100 bytes went from 40,000 to
+370,000 a second, of 20 KB from 36,000 to 100,000, because a send no longer passes two other threads.
 
 ## Signals
 
