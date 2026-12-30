@@ -22,6 +22,7 @@ impl QueryParams {
         self.queries.entry(key).or_default().push(value);
     }
 
+    #[pyo3(signature = (key, default=None))]
     pub fn get(&self, key: String, default: Option<String>) -> Option<String> {
         match self.queries.get(&key) {
             Some(values) => values.last().cloned(),

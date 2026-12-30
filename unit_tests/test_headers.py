@@ -85,3 +85,12 @@ def test_a_header_without_values_reads_as_missing():
 
     assert headers.get("X-Empty") is None
     assert headers["X-Empty"] is None
+
+
+def test_query_params_get_needs_no_default():
+    query_params = QueryParams()
+    query_params.set("a", "1")
+
+    assert query_params.get("a") == "1"
+    assert query_params.get("b") is None
+    assert query_params.get("b", "fallback") == "fallback"
