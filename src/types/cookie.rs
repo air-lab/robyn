@@ -1,5 +1,6 @@
 use actix_web::cookie_0_18::{Cookie as ActixCookie, SameSite};
 use log::debug;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::collections::HashMap;
 use std::fmt;
@@ -8,12 +9,19 @@ use std::fmt;
 #[derive(Debug, Clone)]
 pub enum CookieError {
     InvalidSameSite(String),
+    /// The part of the cookie that holds a character which would end it.
+    InvalidCharacter(&'static str),
 }
 
 impl fmt::Display for CookieError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CookieError::InvalidSameSite(msg) => write!(f, "Invalid SameSite value: {}", msg),
+            CookieError::InvalidCharacter(part) => write!(
+                f,
+                "The {part} of a cookie must not contain ';' or a control character, and its name must not be empty or \
+                 contain '='"
+            ),
         }
     }
 }
@@ -105,10 +113,33 @@ impl Cookie {
 }
 
 impl Cookie {
+    /// Refuse what would end an attribute (RFC 6265, section 4.1.1), so that a value cannot bring attributes of its own.
+    /// Other characters outside the grammar, a space or a quote for example, are sent as they are, as browsers take them.
+    fn check(&self, name: &str) -> Result<(), CookieError> {
+        let parts = [
+            ("name", Some(name)),
+            ("value", Some(self.value.as_str())),
+            ("path", self.path.as_deref()),
+            ("domain", self.domain.as_deref()),
+        ];
+        let ends = |c: char| c == ';' || c.is_ascii_control();
+
+        if name.is_empty() || name.contains('=') {
+            return Err(CookieError::InvalidCharacter("name"));
+        }
+
+        match parts
+            .iter()
+            .find(|(_, text)| text.is_some_and(|text| text.contains(ends)))
+        {
+            Some((part, _)) => Err(CookieError::InvalidCharacter(part)),
+            None => Ok(()),
+        }
+    }
+
     /// Serialize cookie to Set-Cookie header value format.
     ///
-    /// Uses actix-web's cookie crate for RFC 6265 compliant serialization
-    /// which handles proper validation and encoding of cookie values.
+    /// The cookie crate writes the parts as they are; `check` has refused what must not be there.
     ///
     /// Returns an error if SameSite has an invalid value.
     pub fn to_header_value(&self, name: &str) -> Result<String, CookieError> {
@@ -158,9 +189,15 @@ impl Cookies {
         }
     }
 
-    /// Set a cookie with the given name
-    pub fn set(&mut self, name: String, cookie: Cookie) {
+    /// Set a cookie with the given name. Every cookie passes here, and raises `ValueError` when a part of it would not
+    /// stay in its place.
+    pub fn set(&mut self, name: String, cookie: Cookie) -> PyResult<()> {
+        cookie
+            .check(&name)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+
         self.cookies.insert(name, cookie);
+        Ok(())
     }
 
     /// Get a cookie by name
@@ -175,8 +212,8 @@ impl Cookies {
 
     /// Mark a cookie for deletion by setting it to expire immediately.
     /// This sets max_age=0 which tells the browser to delete the cookie.
-    pub fn delete(&mut self, name: String) {
-        self.cookies.insert(name, Cookie::deleted());
+    pub fn delete(&mut self, name: String) -> PyResult<()> {
+        self.set(name, Cookie::deleted())
     }
 
     /// Check if the collection is empty
@@ -194,8 +231,8 @@ impl Cookies {
         self.cookies.keys().cloned().collect()
     }
 
-    pub fn __setitem__(&mut self, name: String, cookie: Cookie) {
-        self.set(name, cookie);
+    pub fn __setitem__(&mut self, name: String, cookie: Cookie) -> PyResult<()> {
+        self.set(name, cookie)
     }
 
     pub fn __getitem__(&self, name: String) -> Option<Cookie> {
@@ -242,6 +279,36 @@ impl CookiesIter {
             Some(key)
         } else {
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is refused must not change what is sent for every other cookie.
+    #[test]
+    fn a_valid_cookie_is_sent_byte_for_byte() {
+        for value in [
+            "",
+            "a b",
+            r#"a "quoted", one"#,
+            r#"{"json": [1, 2]}"#,
+            "a=b==",
+            "жé",
+            r"back\slash",
+        ] {
+            let cookie = Cookie {
+                value: value.to_string(),
+                path: Some("/a b".to_string()),
+                ..Cookie::deleted()
+            };
+
+            assert_eq!(
+                cookie.to_header_value("name").unwrap(),
+                format!("name={value}; Path=/a b; Max-Age=0")
+            );
         }
     }
 }

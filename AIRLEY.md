@@ -124,6 +124,12 @@ works as before; changing the object the response was made of no longer changes 
 copy by hand. The dicts of a `Request` that an application builds, its path parameters and form data, stay the ones it
 gave.
 
+`set_cookie`, `cookies.set`, `cookies[...] = ...` and `cookies.delete` raise `ValueError` for a `;` or a control
+character in the name, value, path or domain, and for a name that is empty or holds `=`. Robyn 0.88.0 sent them as
+they were: a value with `; Domain=...` in it gave the cookie that domain, and one with a line break turned the whole
+answer into a 500. Everything else is sent byte for byte as before, also what RFC 6265 leaves out and browsers take, a
+space or a quote.
+
 A hook with a path runs for every HTTP method, and on a `SubRouter` its path is relative to the prefix, as the path of
 a route is; Robyn 0.88.0 ran it for GET only and ignored the prefix, so a guard on a path let the other requests pass.
 Every hook whose path matches runs: the global ones first, then those with a path, in the order they were added. A

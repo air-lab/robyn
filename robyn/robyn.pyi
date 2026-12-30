@@ -611,6 +611,9 @@ class Response:
             secure (bool): Only send over HTTPS
             http_only (bool): Not accessible via JavaScript
             same_site (str | None): "Strict", "Lax", or "None"
+
+        Raises:
+            ValueError: A part of the cookie holds ``;`` or a control character, or the name is empty or holds ``=``.
         """
         pass
 

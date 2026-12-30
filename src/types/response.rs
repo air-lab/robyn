@@ -706,10 +706,8 @@ impl PyResponse {
         );
 
         self.cookies
-            .try_borrow_mut(py)
-            .expect("value already borrowed")
-            .set(key.to_string(), cookie);
-        Ok(())
+            .try_borrow_mut(py)?
+            .set(key.to_string(), cookie)
     }
 }
 
