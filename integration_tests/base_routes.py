@@ -291,6 +291,18 @@ async def async_middlewares(request: Request):
     return "async middlewares"
 
 
+@app.get("/middlewares/body/:kind")
+def middleware_body(request: Request):
+    return Response(200, Headers({}), {"text": "жé😀", "binary": b"\xff\x00", "empty": ""}[request.path_params["kind"]])
+
+
+@app.after_request("/middlewares/body/:kind")
+def look_at_the_body(response: Response):
+    response.headers.set("seen", f"{type(response.description).__name__} {len(response.description)}")
+    assert response.description is response.description
+    return response
+
+
 @app.before_request("/sync/middlewares/401")
 def sync_before_request_401():
     return Response(401, Headers({}), "sync before request 401")

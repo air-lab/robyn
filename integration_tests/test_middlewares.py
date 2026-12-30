@@ -110,3 +110,16 @@ def test_contextvars_propagate_across_hooks(function_type: str, expected: str, s
     r = get(f"/{function_type}/contextvars/route")
     assert r.text == expected, "Route handler did not observe ContextVar set in before_request"
     assert r.headers.get("x-ctxvar-after") == expected, "after_request did not observe ContextVar set in before_request"
+
+
+@pytest.mark.parametrize(
+    "kind, seen, sent",
+    [("text", "str 3", "жé😀".encode()), ("binary", "bytes 2", b"\xff\x00"), ("empty", "str 0", b"")],
+)
+def test_a_hook_that_looks_at_the_body_leaves_it_as_it_is(kind: str, seen: str, sent: bytes, session):
+    """The server decodes a body only for a hook that asks for it. The hook sees text as `str` and anything else as
+    `bytes`, and the client gets the bytes of the handler."""
+    r = get(f"/middlewares/body/{kind}")
+
+    assert r.headers["seen"] == seen
+    assert r.content == sent

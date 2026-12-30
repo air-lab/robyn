@@ -92,20 +92,10 @@ fn extract_response_type_fast(output: &Bound<'_, PyAny>) -> PyResult<ResponseTyp
     //    `cast_exact` (not `cast`) so that user `Response` subclasses
     //    with overridden properties fall through to the getattr-based slow
     //    path below, preserving their custom read semantics.
-    if let Ok(py_resp) = output.cast_exact::<PyResponse>() {
-        let borrowed = py_resp.borrow();
-        let description =
-            crate::types::get_description_from_pyobject(borrowed.description.bind(py))?;
-        let headers = borrowed.headers.borrow(py).clone();
-        let cookies = borrowed.cookies.borrow(py).clone();
-        return Ok(ResponseType::Standard(Response {
-            status_code: borrowed.status_code,
-            response_type: borrowed.response_type.clone(),
-            headers,
-            description,
-            file_path: borrowed.file_path.clone(),
-            cookies,
-        }));
+    if let Ok(response) = output.cast_exact::<PyResponse>() {
+        return Ok(ResponseType::Standard(
+            response.try_borrow()?.to_response(py)?,
+        ));
     }
 
     // 2. Bare dict/list — serialize via orjson directly in Rust.

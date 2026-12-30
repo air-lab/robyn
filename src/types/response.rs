@@ -9,6 +9,7 @@ use futures::Stream;
 use pyo3::{
     exceptions::{PyIOError, PyTypeError},
     prelude::*,
+    sync::PyOnceLock,
     types::{PyBytes, PyDict, PyEllipsis},
     Bound, IntoPyObject,
 };
@@ -425,23 +426,16 @@ impl<'py> IntoPyObject<'py> for Response {
     type Error = PyErr;
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         let headers = self.headers.into_pyobject(py)?.extract()?;
-
-        let description = if self.description.is_empty() {
-            "".into_pyobject(py)?.into_any()
-        } else {
-            match std::str::from_utf8(&self.description) {
-                Ok(s) => s.into_pyobject(py)?.into_any(),
-                Err(_) => PyBytes::new(py, &self.description).into_any(),
-            }
-        };
-
         let cookies: Py<Cookies> = Py::new(py, self.cookies)?;
 
         let response = PyResponse {
             status_code: self.status_code,
             response_type: self.response_type,
             headers,
-            description: description.into(),
+            description: Description::Held {
+                bytes: self.description,
+                shown: PyOnceLock::new(),
+            },
             file_path: self.file_path,
             cookies,
         };
@@ -449,8 +443,18 @@ impl<'py> IntoPyObject<'py> for Response {
     }
 }
 
+/// The body of a Python response: what Python gave, or what the server holds while the `after_request` hooks
+/// run. Most hooks never look at the body, so it becomes a `str` or `bytes` only when one does: for a long
+/// text that is not ASCII, decoding and encoding it again cost more than the rest of the answer.
+enum Description {
+    Given(Py<PyAny>),
+    Held {
+        bytes: Vec<u8>,
+        shown: PyOnceLock<Py<PyAny>>,
+    },
+}
+
 #[pyclass(name = "Response")]
-#[derive(Debug, Clone)]
 pub struct PyResponse {
     #[pyo3(get)]
     pub status_code: u16,
@@ -458,12 +462,30 @@ pub struct PyResponse {
     pub response_type: String,
     #[pyo3(get, set)]
     pub headers: Py<Headers>,
-    #[pyo3(get)]
-    pub description: Py<PyAny>,
+    description: Description,
     #[pyo3(get)]
     pub file_path: Option<String>,
     #[pyo3(get)]
     pub cookies: Py<Cookies>,
+}
+
+impl PyResponse {
+    /// The response as the server sends it.
+    pub fn to_response(&self, py: Python<'_>) -> PyResult<Response> {
+        let description = match &self.description {
+            Description::Given(given) => get_description_from_pyobject(given.bind(py))?,
+            Description::Held { bytes, .. } => bytes.clone(),
+        };
+
+        Ok(Response {
+            status_code: self.status_code,
+            response_type: self.response_type.clone(),
+            headers: self.headers.try_borrow(py)?.clone(),
+            description,
+            file_path: self.file_path.clone(),
+            cookies: self.cookies.try_borrow(py)?.clone(),
+        })
+    }
 }
 
 #[pyclass(name = "StreamingResponse")]
@@ -585,16 +607,32 @@ impl PyResponse {
             // we should be handling based on headers but works for now
             response_type: "text".to_string(),
             headers: headers_output,
-            description,
+            description: Description::Given(description),
             file_path: None,
             cookies,
         })
     }
 
+    #[getter]
+    pub fn get_description(&self, py: Python) -> PyResult<Py<PyAny>> {
+        let (bytes, shown) = match &self.description {
+            Description::Given(given) => return Ok(given.clone_ref(py)),
+            Description::Held { bytes, shown } => (bytes, shown),
+        };
+        let shown = shown.get_or_try_init(py, || -> PyResult<_> {
+            Ok(match std::str::from_utf8(bytes) {
+                Ok(text) => text.into_pyobject(py)?.into_any().unbind(),
+                Err(_) => PyBytes::new(py, bytes).into_any().unbind(),
+            })
+        })?;
+
+        Ok(shown.clone_ref(py))
+    }
+
     #[setter]
     pub fn set_description(&mut self, py: Python, description: Py<PyAny>) -> PyResult<()> {
         check_description_type(py, &description)?;
-        self.description = description;
+        self.description = Description::Given(description);
         Ok(())
     }
 
@@ -605,7 +643,7 @@ impl PyResponse {
 
         match read_file(file_path) {
             Ok(content) => {
-                self.description = PyBytes::new(py, &content).into();
+                self.description = Description::Given(PyBytes::new(py, &content).into());
                 Ok(())
             }
             Err(e) => Err(PyIOError::new_err(format!("Failed to read file: {}", e))),
@@ -650,6 +688,10 @@ impl FromPyObject<'_, '_> for Response {
 
     #[inline]
     fn extract(obj: pyo3::Borrowed<'_, '_, PyAny>) -> Result<Self, Self::Error> {
+        if let Ok(response) = obj.cast_exact::<PyResponse>() {
+            return response.try_borrow()?.to_response(obj.py());
+        }
+
         let type_name = obj.get_type().name()?;
         if type_name != "Response" {
             return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
