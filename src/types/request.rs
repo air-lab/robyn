@@ -123,8 +123,10 @@ impl BodyLimits {
     }
 }
 
-/// One request's share of the memory in `BodyLimits`. `index()` holds it until the request has its
-/// answer, because the body lives that long; dropping it returns the share.
+/// One request's share of the memory in `BodyLimits`; dropping the last clone returns it. `index()`
+/// holds it until the request has its answer, because the body lives that long. A streamed answer is
+/// only beginning then, and its generator may keep the request, so the stream takes the share over
+/// from the request's extensions (`StreamingResponse::respond_to`) and holds it to its end.
 #[derive(Clone, Default)]
 pub struct BodyShare(Rc<RefCell<Option<OwnedSemaphorePermit>>>);
 

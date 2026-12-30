@@ -642,6 +642,9 @@ async fn index(
     // it keeps the rest of the body and closes the connection in stages (`RefusedResponse`).
     let body = SharedPayload::new(payload);
     let body_share = BodyShare::default();
+
+    req.extensions_mut().insert(body_share.clone());
+
     let (request, mut body_pump) = match Request::from_actix_request(
         &req,
         body.clone(),

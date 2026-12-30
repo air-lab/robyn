@@ -2,7 +2,9 @@ use actix_http::{
     body::{BodySize, BoxBody, MessageBody},
     StatusCode,
 };
-use actix_web::{web::Bytes, HttpRequest, HttpResponse, HttpResponseBuilder, Responder};
+use actix_web::{
+    web::Bytes, HttpMessage, HttpRequest, HttpResponse, HttpResponseBuilder, Responder,
+};
 use futures::Stream;
 use pyo3::{
     exceptions::{PyIOError, PyTypeError},
@@ -23,7 +25,7 @@ use crate::types::{check_body_type, check_description_type, get_description_from
 use super::cookie::{Cookie, Cookies};
 use super::headers::Headers;
 use super::peer::{PeerSocket, WhileConnected};
-use super::request::SharedPayload;
+use super::request::{BodyShare, SharedPayload};
 use super::stream_sink::{chunk_bytes, StreamSink};
 
 /// RFC 9112 section 9.6: after a refusal the server keeps reading and dropping the rest of the
@@ -232,9 +234,12 @@ impl Responder for StreamingResponse {
             .append_header(("Pragma", "no-cache"))
             .append_header(("Expires", "0"));
 
+        // The generator may keep the request to its last event, so the body stays charged until then.
+        let body_share = req.extensions_mut().remove::<BodyShare>();
+
         // Create the optimized stream from the Python generator
         let stream = WhileConnected::new(
-            create_python_stream(self.content_generator),
+            create_python_stream(self.content_generator, body_share),
             req.conn_data::<PeerSocket>().copied(),
         );
 
@@ -255,6 +260,8 @@ impl Responder for StreamingResponse {
 /// Plain sync generators do not define the method and the call is a no-op.
 struct PythonStreamState {
     generator: Py<PyAny>,
+    /// Held only for its drop: the request body's share of the memory for buffered bodies.
+    _body_share: Option<BodyShare>,
 }
 
 impl Drop for PythonStreamState {
@@ -283,6 +290,7 @@ impl Drop for PythonStreamState {
 /// blocks while it works, so each of its steps runs on a thread of the blocking pool.
 fn create_python_stream(
     generator: Py<PyAny>,
+    body_share: Option<BodyShare>,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, actix_web::Error>>>> {
     let pushed = Python::attach(|py| -> PyResult<_> {
         let generator = generator.bind(py);
@@ -298,7 +306,10 @@ fn create_python_stream(
     });
 
     // From here on the state owns the generator: dropping the stream abandons it.
-    let state = PythonStreamState { generator };
+    let state = PythonStreamState {
+        generator,
+        _body_share: body_share,
+    };
 
     match pushed {
         Ok(Some(chunks)) => Box::pin(futures::stream::unfold(

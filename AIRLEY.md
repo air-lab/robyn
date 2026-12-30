@@ -47,8 +47,9 @@ is refused before anything is read. A body over the limit answers 413, a broken 
 `{"message", "code"}` with `PAYLOAD_TOO_LARGE` or `INVALID_REQUEST_BODY`. These refusals log at debug level.
 
 **Memory.** All buffered bodies of a process share `ROBYN_MAX_BUFFERED_SIZE` bytes, counted as they arrive and
-returned when the request has its answer. Without the variable it is 128 MiB, or one largest body when that is
-more; a smaller value than one largest body stops the start. A body that finds no room answers 503 `SERVER_BUSY`
+returned when the request has its answer; a streamed answer keeps its share until the stream ends or the client
+leaves, because the generator may hold the request that long. Without the variable it is 128 MiB, or one largest
+body when that is more; a smaller value than one largest body stops the start. A body that finds no room answers 503 `SERVER_BUSY`
 with `Retry-After: 5`, and the log says so at most once a minute. The first 64 KiB of every body are free. The
 count is of bytes on the wire: a process holds more while Python copies a body, so give it more memory than that.
 
