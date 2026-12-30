@@ -108,7 +108,8 @@ thread. Before, each held one, and actix gives a worker 512 threads divided by t
 - A sync generator still blocks a thread while it works.
 - A waiting stream looks at its socket once a second and ends when the client has closed its side, as nginx, Go and Node
   do. An abandoned stream cancels the task and closes the generator on its own loop. Ordinary requests keep the actix
-  behaviour, so their `after_request` hooks run.
+  behaviour, so their `after_request` hooks run. A client that leaves while the generator already cleans up does not
+  cancel the cleanup.
 - `aiter(response.content)` returns the async generator behind a `StreamingResponse`. A wrapper around a stream must stay
   async: a synchronous one puts the stream back on a thread.
 

@@ -188,6 +188,9 @@ class AsyncGeneratorWrapper:
         except Exception:
             logger.exception("The generator of a streaming response failed")
         finally:
+            # Only the cleanup is left. `_stop_task` finds no task any more, so a client that leaves now
+            # does not cancel it halfway.
+            self._task = None
             sink.close()
 
             if not completed:

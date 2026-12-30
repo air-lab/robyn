@@ -93,3 +93,36 @@ def test_owned_loop_thread_is_cleaned_up_when_dropped_early():
 
     thread.join(timeout=3)
     assert not thread.is_alive()
+
+
+def test_a_client_that_leaves_during_the_cleanup_does_not_cancel_it():
+    """A stream that already closes its generator must let the cleanup finish: it releases what the stream
+    held, and a send that finds the client gone races with the notice that it left."""
+    cleaned = []
+
+    async def main():
+        cleaning = asyncio.Event()
+
+        async def gen():
+            try:
+                yield "a"
+            finally:
+                cleaning.set()
+                await asyncio.sleep(0.01)
+                cleaned.append(True)
+
+        class LeftClient:
+            def send(self, chunk):
+                return False
+
+            def close(self):
+                pass
+
+        wrapper = AsyncGeneratorWrapper(gen())
+        wrapper.stream_into(LeftClient())
+        await asyncio.wait_for(cleaning.wait(), 5)
+        wrapper.abandon()
+        await asyncio.sleep(0.1)
+
+    asyncio.run(main())
+    assert cleaned == [True]
