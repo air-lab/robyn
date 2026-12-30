@@ -5,6 +5,7 @@ import mimetypes
 import os
 import threading
 import weakref
+from contextlib import suppress
 from contextvars import Context
 from typing import AsyncGenerator, Generator, Optional, Union
 
@@ -163,18 +164,20 @@ class AsyncGeneratorWrapper:
         # hold what ended with it, a database transaction for example.
         self._loop.call_soon_threadsafe(self._start_task, sink, context=Context())
 
-    def _start_task(self, sink: StreamSink) -> None:
+    def _start_task(self, sink: StreamSink | None) -> None:
         self._task = self._loop.create_task(self._run_into(sink))
         _running_streams.add(self._task)
         self._task.add_done_callback(_running_streams.discard)
 
-    async def _run_into(self, sink: StreamSink) -> None:
+    async def _run_into(self, sink: StreamSink | None) -> None:
         """Push every chunk; a full sink makes the generator wait, a closed one ends it."""
         self._task_started = True
         completed = False
 
         try:
-            if not self._abandoned:
+            if self._abandoned or sink is None:
+                await self._cancel_at_first_wait()
+            else:
                 async for chunk in self._async_gen:
                     accepted = sink.send(chunk)
 
@@ -191,12 +194,34 @@ class AsyncGeneratorWrapper:
             # Only the cleanup is left. `_stop_task` finds no task any more, so a client that leaves now
             # does not cancel it halfway.
             self._task = None
-            sink.close()
+
+            if sink is not None:
+                sink.close()
 
             if not completed:
                 await self._close_generator()
 
             self._finish()
+
+    async def _cancel_at_first_wait(self) -> None:
+        """Start a generator whose client has left already, as if it had left a moment later.
+
+        Closing a generator that never started runs none of its cleanup, and an application relies on the cleanup
+        to give back what the stream or its handler took.
+        A generator that ends before it waits or yields has its first wait in the cleanup itself, which is cancelled.
+        """
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+
+        try:
+            with suppress(StopAsyncIteration):
+                await anext(self._async_gen)
+
+            # It had nothing to wait for. The cancellation ends here, before the cleanup.
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            pass
 
     async def _close_generator(self) -> None:
         """Let the generator run its cleanup on its own loop."""
@@ -320,9 +345,12 @@ class AsyncGeneratorWrapper:
         if exhausted:
             return
 
-        if self._streaming:
+        if self._streaming or self._iterator is None:
             try:
-                self._loop.call_soon_threadsafe(self._stop_task)
+                if self._streaming:
+                    self._loop.call_soon_threadsafe(self._stop_task)
+                else:
+                    self._loop.call_soon_threadsafe(self._start_task, None, context=Context())
             except RuntimeError:
                 logger.error("Cannot close an abandoned stream because its event loop is closed")
 

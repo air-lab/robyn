@@ -7,7 +7,7 @@ use actix_web::{
 };
 use futures::Stream;
 use pyo3::{
-    exceptions::{PyIOError, PyTypeError},
+    exceptions::{PyIOError, PyStopIteration, PyTypeError},
     prelude::*,
     sync::PyOnceLock,
     types::{PyBytes, PyDict, PyEllipsis},
@@ -45,11 +45,11 @@ pub struct Response {
     pub cookies: Cookies,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct StreamingResponse {
     pub status_code: u16,
     pub headers: Headers,
-    pub content_generator: Py<PyAny>,
+    content: PythonStream,
 }
 
 /// An answer given before the request body was read to its end. It carries `Connection: close`
@@ -197,11 +197,15 @@ impl Responder for Response {
 }
 
 impl StreamingResponse {
-    pub fn new(status_code: u16, headers: Headers, content_generator: Py<PyAny>) -> Self {
+    pub fn new(status_code: u16, headers: Headers, generator: Py<PyAny>) -> Self {
         Self {
             status_code,
             headers,
-            content_generator,
+            content: PythonStream {
+                generator,
+                started: false,
+                body_share: None,
+            },
         }
     }
 }
@@ -209,7 +213,7 @@ impl StreamingResponse {
 impl Responder for StreamingResponse {
     type Body = BoxBody;
 
-    fn respond_to(self, req: &HttpRequest) -> HttpResponse<Self::Body> {
+    fn respond_to(mut self, req: &HttpRequest) -> HttpResponse<Self::Body> {
         let mut response_builder = HttpResponseBuilder::new(
             StatusCode::from_u16(self.status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         );
@@ -236,11 +240,11 @@ impl Responder for StreamingResponse {
             .append_header(("Expires", "0"));
 
         // The generator may keep the request to its last event, so the body stays charged until then.
-        let body_share = req.extensions_mut().remove::<BodyShare>();
+        self.content.body_share = req.extensions_mut().remove::<BodyShare>();
 
         // Create the optimized stream from the Python generator
         let stream = WhileConnected::new(
-            create_python_stream(self.content_generator, body_share),
+            create_python_stream(self.content),
             req.conn_data::<PeerSocket>().copied(),
         );
 
@@ -249,23 +253,21 @@ impl Responder for StreamingResponse {
     }
 }
 
-/// State for one Python-driven streaming response.
+/// The generator of a streamed response, from the moment the handler returned it to the end of the stream.
 ///
-/// Dropping the state means the client disconnected or the response was
-/// otherwise abandoned. The in-flight `__next__` call (if any) is still
-/// blocked in a worker thread on the generator's next step, and that call
-/// keeps the generator object alive, so the generator could outlive the
-/// response and keep holding upstream resources. Calling `abandon`
-/// on drop cancels that step and schedules the generator close so the
-/// async generator unwinds promptly.
-/// Plain sync generators do not define the method and the call is a no-op.
-struct PythonStreamState {
+/// Dropping it means that nobody takes the stream, any more or at all, and an application relies on the cleanup in its
+/// generator either way. An async generator does the rest itself (`AsyncGeneratorWrapper.abandon`). A sync one that is
+/// stepped is closed when its last step lets it go; one that never started is started for its cleanup.
+#[derive(Debug)]
+struct PythonStream {
     generator: Py<PyAny>,
+    /// Whether a sync generator was stepped.
+    started: bool,
     /// Held only for its drop: the request body's share of the memory for buffered bodies.
-    _body_share: Option<BodyShare>,
+    body_share: Option<BodyShare>,
 }
 
-impl Drop for PythonStreamState {
+impl Drop for PythonStream {
     fn drop(&mut self) {
         // `Py::clone` requires the GIL, so bind the stored pointer inside the
         // attach block instead of cloning it outside.
@@ -277,7 +279,11 @@ impl Drop for PythonStreamState {
                         log::error!("Failed to abandon Python streaming response: {}", error);
                     }
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    if !self.started && generator.hasattr("close").unwrap_or(false) {
+                        start_and_close(generator.clone().unbind());
+                    }
+                }
                 Err(error) => {
                     log::error!("Failed to inspect Python streaming response: {}", error);
                 }
@@ -286,15 +292,38 @@ impl Drop for PythonStreamState {
     }
 }
 
+/// Take one step of a sync generator and close it, on a thread of its own because it blocks. Closing one that never
+/// started runs none of its cleanup.
+fn start_and_close(generator: Py<PyAny>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+
+    runtime.spawn_blocking(move || {
+        Python::attach(|py| {
+            let generator = generator.bind(py);
+            let closed = generator
+                .call_method0("__next__")
+                .and_then(|_| generator.call_method0("close"));
+
+            match closed {
+                Err(e) if !e.is_instance_of::<PyStopIteration>(py) => {
+                    log::error!("Failed to close a stream that nobody waits for: {}", e);
+                }
+                _ => {}
+            }
+        })
+    });
+}
+
 /// The body of a streaming response. An async generator pushes its chunks from a task on its own loop
 /// (`StreamSink`), so any number of streams may wait for their next event at once. A sync generator
 /// blocks while it works, so each of its steps runs on a thread of the blocking pool.
 fn create_python_stream(
-    generator: Py<PyAny>,
-    body_share: Option<BodyShare>,
+    content: PythonStream,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, actix_web::Error>>>> {
     let pushed = Python::attach(|py| -> PyResult<_> {
-        let generator = generator.bind(py);
+        let generator = content.generator.bind(py);
 
         if !generator.hasattr("stream_into")? {
             return Ok(None);
@@ -306,22 +335,16 @@ fn create_python_stream(
         Ok(Some(chunks))
     });
 
-    // From here on the state owns the generator: dropping the stream abandons it.
-    let state = PythonStreamState {
-        generator,
-        _body_share: body_share,
-    };
-
     match pushed {
         Ok(Some(chunks)) => Box::pin(futures::stream::unfold(
-            (chunks, state),
-            |(mut chunks, state)| async move {
+            (chunks, content),
+            |(mut chunks, content)| async move {
                 let chunk = chunks.recv().await?;
 
-                Some((Ok(chunk), (chunks, state)))
+                Some((Ok(chunk), (chunks, content)))
             },
         )),
-        Ok(None) => Box::pin(futures::stream::unfold(state, step_sync_generator)),
+        Ok(None) => Box::pin(futures::stream::unfold(content, step_sync_generator)),
         Err(error) => {
             log::error!("Failed to start a streaming response: {}", error);
 
@@ -332,10 +355,11 @@ fn create_python_stream(
 
 /// Run one `__next__` on the blocking pool; the stream ends when the generator does, or fails.
 async fn step_sync_generator(
-    state: PythonStreamState,
-) -> Option<(Result<Bytes, actix_web::Error>, PythonStreamState)> {
-    // The state stays with the stream, so a client that leaves mid-step drops it at once.
-    let generator = Python::attach(|py| state.generator.clone_ref(py));
+    mut content: PythonStream,
+) -> Option<(Result<Bytes, actix_web::Error>, PythonStream)> {
+    // The content stays with the stream, so a client that leaves mid-step drops it at once.
+    let generator = Python::attach(|py| content.generator.clone_ref(py));
+    content.started = true;
     let step = tokio::task::spawn_blocking(move || {
         Python::attach(|py| {
             let chunk = generator
@@ -346,7 +370,7 @@ async fn step_sync_generator(
             match chunk {
                 Ok(chunk) => Some(chunk),
                 Err(e) => {
-                    if !e.is_instance_of::<pyo3::exceptions::PyStopIteration>(py) {
+                    if !e.is_instance_of::<PyStopIteration>(py) {
                         log::error!("Generator error: {}", e);
                     }
                     None
@@ -355,7 +379,7 @@ async fn step_sync_generator(
         })
     });
 
-    Some((Ok(step.await.ok()??), state))
+    Some((Ok(step.await.ok()??), content))
 }
 
 /// Default sentinel for the `description`/`body` constructor args.

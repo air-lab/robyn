@@ -121,6 +121,11 @@ Measured 2026-12-24 with eight hooks, 16 connections, one process, on a 48-core 
 | GET, CPU per request | 214 us | 53 us |
 | Another request's longest wait during ten 24 MiB bodies | 675 ms | 91 ms |
 
+**A client that leaves early.** A request runs to its end whether its client waits or not, and the `after_request`
+hooks run once, with the answer of the handler. actix drops a request whose connection was reset; the rest of it then
+goes on as a task of its own. Only a worker that stops, 30 s after the signal to do so, cuts the requests it still
+has, and the log says so for each.
+
 Tried and left out: mimalloc as the allocator, within 5% of glibc.
 
 ## Response streams
@@ -132,10 +137,13 @@ thread. Before, each held one, and actix gives a worker 512 threads divided by t
 - All steps share one task and one context, so `asyncio.timeout` and context variables work across a `yield`.
 - A sync generator still blocks a thread while it works.
 - A waiting stream looks at its socket once a second and ends when the client has closed its side, as nginx, Go and
-  Node do. An abandoned stream cancels the task and closes the generator on its own loop. Ordinary requests keep the
-  actix behaviour, so their `after_request` hooks run. Only a connection that was reset ends its request at once: the
-  handler still runs to its end, the hooks after it do not, and a stream it returns never starts. A client that leaves
-  while the generator already cleans up does not cancel the cleanup.
+  Node do. An abandoned stream cancels the task and closes the generator on its own loop. A client that leaves while
+  the generator already cleans up does not cancel the cleanup.
+- A generator always starts. When the client was gone before that, it is started and cancelled at its first wait, or
+  closed at its first `yield`, as if the client had left a moment later; a sync one takes one step and is closed.
+  `aclose()` alone runs none of the cleanup of a generator that never started, so an application would need a second
+  way to give back what it took for the stream. A generator that ends before it waits or yields has its first wait in
+  the cleanup itself, and it is that one which is cancelled.
 - `aiter(response.content)` returns the async generator behind a `StreamingResponse`. A wrapper around a stream must stay
   async: a synchronous one puts the stream back on a thread.
 

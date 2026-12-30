@@ -7,6 +7,7 @@ use crate::routers::Router;
 
 use crate::routers::http_router::HttpRouter;
 use crate::routers::{middleware_router::MiddlewareRouter, web_socket_router::WebSocketRouter};
+use crate::run_to_end::RunToEnd;
 use crate::shared_socket::SocketHeld;
 use crate::types::cookie::Cookies;
 use crate::types::function_info::{FunctionInfo, MiddlewareType};
@@ -378,7 +379,7 @@ impl Server {
                                 // Normal path: dynamic routes (and const routes when middlewares exist) require Python
                                 let req_ref = req.clone();
                                 let task_locals = TASK_LOCALS.get().unwrap().clone();
-                                let response = pyo3_async_runtimes::tokio::scope_local(
+                                let request = pyo3_async_runtimes::tokio::scope_local(
                                     task_locals,
                                     async move {
                                         index(
@@ -394,9 +395,8 @@ impl Server {
                                         )
                                         .await
                                     },
-                                )
-                                .await;
-                                response.respond_to(&req_ref)
+                                );
+                                RunToEnd::new(request).await.respond_to(&req_ref)
                             },
                         ))
                 })

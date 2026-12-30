@@ -126,3 +126,45 @@ def test_a_client_that_leaves_during_the_cleanup_does_not_cancel_it():
 
     asyncio.run(main())
     assert cleaned == [True]
+
+
+@pytest.mark.parametrize("started_by_server", [True, False])
+@pytest.mark.parametrize("first_step", ["waits", "yields", "returns"])
+def test_a_stream_abandoned_before_its_start_runs_its_cleanup(first_step, started_by_server):
+    """`aclose()` on a generator that never started skips its `finally`. It is started and cancelled at its first wait
+    instead, as if the client had left a moment later, and then its cleanup is left alone."""
+    steps = []
+
+    async def main():
+        async def gen():
+            try:
+                steps.append("started")
+                if first_step == "waits":
+                    await asyncio.sleep(30)
+                if first_step == "yields":
+                    yield "a"
+            except asyncio.CancelledError:
+                steps.append("cancelled")
+                raise
+            finally:
+                if first_step != "returns":
+                    await asyncio.sleep(0.01)
+                steps.append("cleaned")
+
+        class LeftClient:
+            def send(self, chunk):
+                return False
+
+            def close(self):
+                pass
+
+        wrapper = AsyncGeneratorWrapper(gen())
+
+        if started_by_server:
+            wrapper.stream_into(LeftClient())
+
+        wrapper.abandon()
+        await asyncio.sleep(0.1)
+
+    asyncio.run(main())
+    assert steps == ["started", *(["cancelled"] if first_step == "waits" else []), "cleaned"]

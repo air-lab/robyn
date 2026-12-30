@@ -130,7 +130,7 @@ impl BodyLimits {
 /// holds it until the request has its answer, because the body lives that long. A streamed answer is
 /// only beginning then, and its generator may keep the request, so the stream takes the share over
 /// from the request's extensions (`StreamingResponse::respond_to`) and holds it to its end.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BodyShare(Rc<RefCell<Option<OwnedSemaphorePermit>>>);
 
 impl BodyShare {
