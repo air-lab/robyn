@@ -100,6 +100,9 @@ const FREE_BODY_BYTES: usize = 64 * 1024;
 /// What a client must send, or the end of the body, within one client timeout. A plain silence
 /// timeout would let a client hold its memory for hours with one byte at a time.
 const PACE_BYTES: usize = 64 * 1024;
+/// The most parts of a buffered multipart body. An empty part is about 50 bytes on the wire and several
+/// allocations here, before any hook runs, so the byte cap alone let one request hold up all others.
+const MAX_MULTIPART_PARTS: usize = 1_000;
 /// How often the log may say that the shared memory is taken: a flood must not flood the log too.
 const BUSY_WARNING_SECONDS: u64 = 60;
 
@@ -419,6 +422,10 @@ async fn handle_multipart(
 
     while let Some(item) = payload.next().await {
         let mut field = item.map_err(map_multipart_error)?;
+
+        if multipart_parts.len() == MAX_MULTIPART_PARTS {
+            return Err(ErrorPayloadTooLarge("Multipart body has too many parts"));
+        }
 
         let mut data = Vec::new();
         while let Some(chunk) = field.next().await {

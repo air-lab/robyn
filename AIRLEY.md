@@ -66,9 +66,10 @@ stays unused: closing an idle connection that a proxy is about to reuse would an
 body of all that follows a WebSocket handshake or a `CONNECT`, so on an ordinary route such a request was answered only at
 the client timeout, with 408.
 
-**Multipart.** `Request.multipart_parts` is an ordered list with the field name, filename, declared content type and
-bytes of every part. `request.files` is keyed by filename and loses repeated fields, order and type. Both show the
-same bytes object.
+**Multipart.** A buffered body has at most 1,000 parts; one more answers 413 `PAYLOAD_TOO_LARGE`, because an empty
+part costs the client 50 bytes and the server several allocations before any hook runs. `Request.multipart_parts` is an
+ordered list with the field name, filename, declared content type and bytes of every part. `request.files` is keyed by
+filename and loses repeated fields, order and type. Both show the same bytes object.
 
 **A refused body.** The refusal carries `Connection: close`. The server writes the answer, then reads and drops the
 rest of the body until its end, 5 s without data, or 30 s in all, and closes. Closing at once would reset the

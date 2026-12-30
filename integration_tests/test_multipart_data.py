@@ -1,4 +1,5 @@
 import pytest
+import requests
 
 from integration_tests.helpers.http_methods_helpers import multipart_post
 
@@ -32,3 +33,16 @@ def test_multipart_file_save(session):
 
     with open(saved["report.bin"]["path"], "rb") as saved_file:
         assert saved_file.read() == UPLOAD_CONTENT
+
+
+@pytest.mark.parametrize("parts, status", [(1000, 200), (1001, 413)])
+def test_multipart_parts_are_bounded(parts: int, status: int, session):
+    # Parts are read before any hook, and an empty one is far cheaper to send than to read.
+    part = b'--b\r\nContent-Disposition: form-data; name="n"\r\n\r\n\r\n'
+    res = requests.post(
+        "http://127.0.0.1:8080/sync/form_data",
+        data=part * parts + b"--b--\r\n",
+        headers={"Content-Type": "multipart/form-data; boundary=b"},
+    )
+
+    assert res.status_code == status
