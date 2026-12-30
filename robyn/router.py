@@ -44,6 +44,20 @@ def lower_http_method(method: HttpMethod):
     return (str(method))[11:].lower()
 
 
+def _only_request_param(handler_params: Mapping[str, inspect.Parameter]) -> str | None:
+    """The name of a handler's one parameter when that is the request, as in most handlers; else None.
+
+    Such a handler needs none of the lookups that find out, on every call, what to pass.
+    """
+    if len(handler_params) != 1:
+        return None
+
+    param = next(iter(handler_params.values()))
+    by_name = param.name in _REQUEST_PARAM_NAMES and (param.annotation is param.empty or isinstance(param.annotation, str))
+
+    return param.name if param.annotation is Request or by_name else None
+
+
 class Route(NamedTuple):
     route_type: HttpMethod
     route: str
@@ -223,6 +237,7 @@ class Router(BaseRouter):
         # Detect Pydantic model params once at registration (zero cost if not used)
         pydantic_params = detect_pydantic_params(handler_params)
         check_pydantic_installed_for_handler(handler, pydantic_params)
+        request_param = _only_request_param(handler_params)
 
         # A streamed body is never buffered, so nothing can be parsed from it before the handler.
         if body_stream is not None:
@@ -251,6 +266,9 @@ class Router(BaseRouter):
 
             if not request or (len(handler_params) == 1 and next(iter(handler_params)) is Request):
                 return handler(*args, **kwargs)
+
+            if request_param is not None:
+                return handler(**{request_param: request})
 
             type_mapping = {
                 "request": Request,
