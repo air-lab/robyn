@@ -77,3 +77,11 @@ def test_query_params_multi_items_preserves_duplicates():
     # items() collapses to the last value; multi_items() keeps every value
     assert params.items() == [("tag", "b")]
     assert sorted(params.multi_items()) == [("tag", "a"), ("tag", "b")]
+
+
+def test_a_header_without_values_reads_as_missing():
+    """A panic ends the whole server process, so an empty list must not cause one."""
+    headers = Headers({"X-Empty": []})
+
+    assert headers.get("X-Empty") is None
+    assert headers["X-Empty"] is None

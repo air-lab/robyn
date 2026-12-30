@@ -74,15 +74,8 @@ impl Headers {
     }
 
     pub fn get(&self, key: String) -> Option<String> {
-        // return the last value
-        match self.headers.get(&key.to_lowercase()) {
-            Some(iter) => {
-                let (_, values) = iter.pair();
-                let last_value = values.last().unwrap();
-                Some(last_value.to_string())
-            }
-            None => None,
-        }
+        // return the last value; a header set to an empty list has none
+        self.headers.get(&key.to_lowercase())?.last().cloned()
     }
 
     pub fn get_headers(&self, py: Python) -> Py<PyDict> {
