@@ -196,7 +196,9 @@ where
                 if charge > 0 && !self.share.grow(&self.limits.memory, charge) {
                     warn_memory_taken();
 
-                    return Poll::Ready(Some(Err(PayloadError::Io(ErrorKind::ResourceBusy.into()))));
+                    return Poll::Ready(Some(Err(PayloadError::Io(
+                        ErrorKind::ResourceBusy.into(),
+                    ))));
                 }
 
                 self.since_deadline += chunk.len();

@@ -137,7 +137,9 @@ pub fn deliver(
     let delivery = pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let parcels = join_all(parcels.into_iter().map(Parcel::wait_for_room)).await;
 
-        Ok(Delivery(Mutex::new(parcels.into_iter().flatten().collect())))
+        Ok(Delivery(Mutex::new(
+            parcels.into_iter().flatten().collect(),
+        )))
     })?;
 
     SEND_WHEN_ROOM

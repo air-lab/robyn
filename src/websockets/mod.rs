@@ -385,8 +385,7 @@ pub async fn start_web_socket(
     }
 
     let protocol = permit.as_ref().map(|permit| permit.protocol.as_str());
-    let (response, _, frames) =
-        actix_ws::handle_with_protocols(&req, stream, protocol.as_slice())?;
+    let (response, _, frames) = actix_ws::handle_with_protocols(&req, stream, protocol.as_slice())?;
     let (outbox, messages) = Outbox::new(permit.is_some());
     // One pong at a time: the reader waits until it is taken, so a client's pings cannot pile up here.
     let (pongs, waiting_pongs) = mpsc::channel(1);

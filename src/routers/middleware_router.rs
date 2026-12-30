@@ -50,10 +50,7 @@ impl MiddlewareRouter {
         middleware_type: &MiddlewareType,
         function: FunctionInfo,
     ) -> Result<()> {
-        let hooks = self
-            .hooks
-            .get(middleware_type)
-            .context("No relevant map")?;
+        let hooks = self.hooks.get(middleware_type).context("No relevant map")?;
 
         Arc::make_mut(&mut hooks.global.write().unwrap()).push(function);
         self.has_middleware.store(true, Ordering::Release);
@@ -68,10 +65,7 @@ impl MiddlewareRouter {
         route: &str,
         function: FunctionInfo,
     ) -> Result<()> {
-        let hooks = self
-            .hooks
-            .get(middleware_type)
-            .context("No relevant map")?;
+        let hooks = self.hooks.get(middleware_type).context("No relevant map")?;
         let mut template = MatchItRouter::new();
 
         template.insert(route, ())?;

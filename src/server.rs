@@ -13,9 +13,7 @@ use crate::types::cookie::Cookies;
 use crate::types::function_info::{FunctionInfo, MiddlewareType};
 use crate::types::headers::Headers;
 use crate::types::peer::PeerSocket;
-use crate::types::request::{
-    route_path, BodyLimits, BodyShare, PyRequest, Request, SharedPayload,
-};
+use crate::types::request::{route_path, BodyLimits, BodyShare, PyRequest, Request, SharedPayload};
 use crate::types::response::{RefusedResponse, Response, ResponseType};
 use crate::types::HttpMethod;
 use crate::websockets::start_web_socket;
@@ -709,11 +707,8 @@ async fn index(
 
     // Before middleware
     let global_before = middleware_router.get_global_middlewares(&MiddlewareType::BeforeRequest);
-    let route_before = middleware_router.get_path_hooks(
-        &MiddlewareType::BeforeRequest,
-        &http_method,
-        &asked_path,
-    );
+    let route_before =
+        middleware_router.get_path_hooks(&MiddlewareType::BeforeRequest, &http_method, &asked_path);
     let mut before = BeforeRequest {
         request,
         answer: None,
@@ -819,11 +814,8 @@ async fn index(
 
     // After middleware
     let global_after = middleware_router.get_global_middlewares(&MiddlewareType::AfterRequest);
-    let route_after = middleware_router.get_path_hooks(
-        &MiddlewareType::AfterRequest,
-        &http_method,
-        &asked_path,
-    );
+    let route_after =
+        middleware_router.get_path_hooks(&MiddlewareType::AfterRequest, &http_method, &asked_path);
 
     if !global_after.is_empty() || route_after.is_some() {
         // A streamed answer has no body to hand to a hook; it passes as it is.
