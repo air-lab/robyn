@@ -1,16 +1,15 @@
 import asyncio
 import signal
 import sys
-import time
 import webbrowser
 
-from multiprocess import Process  # type: ignore
-
-from robyn._runtime import GRACEFUL_SHUTDOWN_TIMEOUT
+from robyn.argument_parser import AUTO
 from robyn.events import Events
 from robyn.logger import logger
+from robyn.resources import choose_processes
 from robyn.robyn import FunctionInfo, Headers, Server, SocketHeld
 from robyn.router import GlobalMiddleware, Route, RouteMiddleware
+from robyn.supervisor import Supervisor
 from robyn.types import Directory
 
 
@@ -30,29 +29,6 @@ def _register_graceful_shutdown_handler() -> None:
     signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
 
 
-def _terminate_process_pool(process_pool: list[Process]) -> None:
-    for process in process_pool:
-        try:
-            process.terminate()
-        except ProcessLookupError:
-            pass
-
-    deadline = time.monotonic() + GRACEFUL_SHUTDOWN_TIMEOUT
-    for process in process_pool:
-        remaining_timeout = max(deadline - time.monotonic(), 0)
-        process.join(timeout=remaining_timeout)
-        if process.is_alive():
-            logger.warning(
-                "Worker process %s did not exit gracefully, force killing it.",
-                process.pid,
-            )
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-            process.join()
-
-
 def run_processes(
     url: str,
     port: int,
@@ -64,69 +40,30 @@ def run_processes(
     web_sockets: dict[str, dict],
     event_handlers: dict[Events, FunctionInfo],
     workers: int,
-    processes: int,
+    processes: int | str,
     response_headers: Headers,
     excluded_response_headers_paths: list[str] | None,
     open_browser: bool,
     client_timeout: int = 30,
     keep_alive_timeout: int = 20,
     send_timeout: int = 120,
-) -> list[Process]:
+) -> None:
+    """Serve until told to stop: in this process when it is the only one, else in processes a supervisor keeps running."""
     socket = SocketHeld(url, port, send_timeout)
 
-    process_pool = init_processpool(
-        directories,
-        request_headers,
-        routes,
-        global_middlewares,
-        route_middlewares,
-        web_sockets,
-        event_handlers,
-        socket,
-        workers,
-        processes,
-        response_headers,
-        excluded_response_headers_paths,
-        client_timeout,
-        keep_alive_timeout,
-    )
-
-    def terminating_signal_handler(_sig, _frame):
-        logger.info("Terminating server!!", bold=True)
-        _terminate_process_pool(process_pool)
-
-    signal.signal(signal.SIGINT, terminating_signal_handler)
-    signal.signal(signal.SIGTERM, terminating_signal_handler)
+    if processes == AUTO:
+        choice = choose_processes()
+        processes = choice.count
+        logger.info("Processes: %s, for %s", choice.count, choice.reason)
 
     if open_browser:
         logger.info("Opening browser...")
         webbrowser.open_new_tab(f"http://{url}:{port}/")
 
     logger.info("Press Ctrl + C to stop \n")
-    for process in process_pool:
-        process.join()
 
-    return process_pool
-
-
-def init_processpool(
-    directories: list[Directory],
-    request_headers: Headers,
-    routes: list[Route],
-    global_middlewares: list[GlobalMiddleware],
-    route_middlewares: list[RouteMiddleware],
-    web_sockets: dict[str, dict],
-    event_handlers: dict[Events, FunctionInfo],
-    socket: SocketHeld,
-    workers: int,
-    processes: int,
-    response_headers: Headers,
-    excluded_response_headers_paths: list[str] | None,
-    client_timeout: int = 30,
-    keep_alive_timeout: int = 20,
-) -> list[Process]:
-    process_pool: list = []
-    if sys.platform.startswith("win32") or processes == 1:
+    def serve() -> None:
+        """Serve in the process that calls, on a socket all of them share."""
         spawn_process(
             directories,
             request_headers,
@@ -135,7 +72,7 @@ def init_processpool(
             route_middlewares,
             web_sockets,
             event_handlers,
-            socket,
+            socket.try_clone(),
             workers,
             response_headers,
             excluded_response_headers_paths,
@@ -143,32 +80,10 @@ def init_processpool(
             keep_alive_timeout,
         )
 
-        return process_pool
-
-    for _ in range(processes):
-        copied_socket = socket.try_clone()
-        process = Process(
-            target=spawn_process,
-            args=(
-                directories,
-                request_headers,
-                routes,
-                global_middlewares,
-                route_middlewares,
-                web_sockets,
-                event_handlers,
-                copied_socket,
-                workers,
-                response_headers,
-                excluded_response_headers_paths,
-                client_timeout,
-                keep_alive_timeout,
-            ),
-        )
-        process.start()
-        process_pool.append(process)
-
-    return process_pool
+    if sys.platform.startswith("win32") or processes == 1:
+        serve()
+    else:
+        Supervisor(serve, int(processes)).run()
 
 
 def initialize_event_loop():

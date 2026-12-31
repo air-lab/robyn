@@ -40,6 +40,23 @@ source calls neither. The branch uses pyo3 and pyo3-async-runtimes 0.30 and pyth
 - The module still declares that it needs the GIL (`gil_used = true`), as it did by default until pyo3 0.28. Its code
   was never checked for a Python without the GIL.
 
+## Processes
+
+Python runs on one processor per process, so a server uses a machine through several processes. `--workers` adds threads
+that all wait for the same Python and gains nothing: 494 requests a second with one, 498 with two.
+
+- **`--processes auto`** takes one for every processor the container may use (`cpu.max`), eight at most where nobody has set
+  a limit, and never more than its memory (`memory.max`) holds if each grows to the size of the loaded application.
+  The log names the number and what decided it. `--fast` is as before: twice the cores of the host and one, whatever the
+  limits.
+- **A process that dies is replaced.** Robyn 0.88.0 went on with one less. The pause before the next one grows from 0.5 to
+  30 s while starts fail; when every place has failed three times in a row, the server ends with code 1, so whoever runs
+  it can see that.
+- **The processes share the memory of the application.** The supervisor sets its objects aside (`gc.freeze`) before it
+  copies itself, or the first full garbage collection would give each process a copy of its own.
+- **Stopping.** SIGTERM and Ctrl+C reach the supervisor, which asks each process once. The processes end with a supervisor
+  that was killed.
+
 ## Queries
 
 `QueryParams` writes nothing to the log. Robyn 0.88.0 logged the whole map again for every parameter at debug level, so one

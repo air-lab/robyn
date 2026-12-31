@@ -1,6 +1,19 @@
 import argparse
 import os
 
+AUTO = "auto"
+
+
+def _process_count(value: str) -> int | str:
+    """Read ``--processes``: a number, or ``auto`` for as many as the machine and its limits hold."""
+    if value == AUTO:
+        return AUTO
+
+    if not value.isdecimal() or int(value) < 1:
+        raise argparse.ArgumentTypeError(f"{value!r} is neither a number above zero nor {AUTO!r}")
+
+    return int(value)
+
 
 class Config:
     def __init__(self) -> None:
@@ -8,10 +21,10 @@ class Config:
         self.parser = parser
         parser.add_argument(
             "--processes",
-            type=int,
+            type=_process_count,
             default=None,
             required=False,
-            help="Choose the number of processes. [Default: 1]",
+            help="Choose the number of processes, or 'auto' for one per processor this container may use. [Default: 1]",
         )
         parser.add_argument(
             "--workers",
