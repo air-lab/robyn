@@ -45,8 +45,8 @@ source calls neither. The branch uses pyo3 and pyo3-async-runtimes 0.30 and pyth
 Python runs on one processor per process, so a server uses a machine through several processes. `--workers` adds threads
 that all wait for the same Python and gains nothing: 494 requests a second with one, 498 with two.
 
-- **`--processes auto`** takes one for every processor the container may use (`cpu.max`), eight at most where nobody has set
-  a limit, and never more than its memory (`memory.max`) holds if each grows to the size of the loaded application.
+- **`--processes auto`** takes one for every processor the container may use (`cpu.max`), and never more than its memory
+  (`memory.max`) holds if each grows to the size of the loaded application. Without either limit it takes eight at most.
   The log names the number and what decided it. `--fast` is as before: twice the cores of the host and one, whatever the
   limits.
 - **A process that dies is replaced.** Robyn 0.88.0 went on with one less. The pause before the next one grows from 0.5 to

@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 CGROUP = Path("/sys/fs/cgroup")
-# Where nobody has set a limit, other programs share the machine: a database, for one. Every process also holds
-# connections of its own, so more than this many are started only when a limit or a number asks for them.
+# Where nobody has set any limit, nothing tells how much of a large machine is meant for this application. Every process also
+# holds connections of its own, so more than this many are started only when a limit or a number asks for them.
 UNLIMITED_PROCESSES = 8
 
 
@@ -64,15 +64,17 @@ def choose_processes() -> ProcessChoice:
     """
     cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     quota = cpu_quota()
+    limit = memory_limit()
 
-    if quota is None:
-        count, reason = min(cores, UNLIMITED_PROCESSES), f"{cores} cores, no CPU limit"
-    else:
+    if quota is not None:
         # Part of a processor is still used only by a process of its own.
         count, reason = min(cores, math.ceil(quota)), f"a CPU limit of {quota:g}"
+    elif limit is not None:
+        count, reason = cores, f"{cores} cores"
+    else:
+        count, reason = min(cores, UNLIMITED_PROCESSES), f"{cores} cores and no limit"
 
     size = resident_memory()
-    limit = memory_limit()
 
     if size and limit is not None and limit // size < count:
         count = max(1, limit // size)

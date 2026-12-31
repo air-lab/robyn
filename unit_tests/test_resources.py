@@ -41,6 +41,13 @@ def test_a_machine_without_a_limit_is_shared_with_others(machine, cores, expecte
     assert resources.choose_processes().count == expected
 
 
+@pytest.mark.parametrize(("cores", "memory", "expected"), [(4, 2048, 4), (16, 8192, 16), (16, 2048, 4)])
+def test_a_memory_limit_alone_leaves_every_core_to_the_application(machine, cores, memory, expected):
+    machine(cores=cores, memory=str(memory * MIB))
+
+    assert resources.choose_processes().count == expected
+
+
 @pytest.mark.parametrize(("memory", "expected"), [(2048, 4), (1024, 2), (512, 1), (256, 1), (8192, 8)])
 def test_no_more_processes_than_the_memory_holds_at_their_largest(machine, memory, expected):
     machine(cores=48, cpu="800000 100000", memory=str(memory * MIB))
