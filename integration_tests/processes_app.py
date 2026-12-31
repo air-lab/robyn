@@ -1,6 +1,9 @@
-"""Names the process that answers; with ``FAIL_START`` in the environment no process comes to serve."""
+"""Names the process that answers. With ``FAIL_START`` in the environment no process comes to serve, and with ``STUBBORN`` none
+ends when it is asked to.
+"""
 
 import os
+import signal
 
 from robyn import Robyn
 
@@ -19,4 +22,7 @@ async def index():
 
 
 if __name__ == "__main__":
+    if "STUBBORN" in os.environ:
+        signal.signal(signal.SIGTERM, lambda _signal, _frame: None)
+
     app.start(host="127.0.0.1", port=int(os.environ["PORT"]), _check_port=False)

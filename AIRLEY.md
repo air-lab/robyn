@@ -54,8 +54,9 @@ that all wait for the same Python and gains nothing: 494 requests a second with 
   it can see that.
 - **The processes share the memory of the application.** The supervisor sets its objects aside (`gc.freeze`) before it
   copies itself, or the first full garbage collection would give each process a copy of its own.
-- **Stopping.** SIGTERM and Ctrl+C reach the supervisor, which asks each process once. The processes end with a supervisor
-  that was killed.
+- **Stopping.** SIGTERM and Ctrl+C reach the supervisor, which asks each process once. One that has not ended after
+  `ROBYN_SHUTDOWN_TIMEOUT` seconds, 10 without the variable, is killed. The processes end with a supervisor that was
+  killed.
 
 ## Queries
 

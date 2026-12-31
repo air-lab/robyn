@@ -155,19 +155,24 @@ class Supervisor:
             logger.error("Process %s %s after %.0f s. Another one starts in %.1f s.", process.pid, _ending(process.exitcode), lived, pause)
 
     def _stop(self) -> None:
-        """Ask every process to end, and kill those that have not by the end of the shutdown time."""
+        """Ask every process to end, and kill those that have not by the end of the shutdown time.
+
+        ``ROBYN_SHUTDOWN_TIMEOUT`` sets the seconds, for an application that finishes long work first. It is read here, since
+        the application may set it while it loads.
+        """
         running = [place.process for place in self._places if place.process is not None]
+        timeout = float(os.getenv("ROBYN_SHUTDOWN_TIMEOUT", GRACEFUL_SHUTDOWN_TIMEOUT))
 
         for process in running:
             process.terminate()
 
-        deadline = time.monotonic() + GRACEFUL_SHUTDOWN_TIMEOUT
+        deadline = time.monotonic() + timeout
 
         for process in running:
             process.join(timeout=max(deadline - time.monotonic(), 0))
 
             if process.is_alive():
-                logger.warning("Process %s did not exit gracefully, force killing it.", process.pid)
+                logger.warn("Process %s did not exit gracefully, force killing it.", process.pid)
 
                 process.kill()
                 process.join()

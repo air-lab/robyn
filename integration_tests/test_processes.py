@@ -122,6 +122,18 @@ def test_a_signal_ends_every_process(start, number):
     assert not any(map(lives, workers))
 
 
+@pytest.mark.parametrize(("limit", "shortest", "longest"), [("1", 0.9, 5.0), ("4", 3.9, 9.0)])
+def test_a_process_that_does_not_end_is_killed_after_the_time_it_was_given(start, limit, shortest, longest):
+    server, url = start("--processes", "2", STUBBORN="1", ROBYN_SHUTDOWN_TIMEOUT=limit)
+    wait_until(lambda: answers(url))
+    asked = time.monotonic()
+
+    server.terminate()
+
+    assert server.wait(timeout=15) == 0
+    assert shortest < time.monotonic() - asked < longest
+
+
 def test_the_processes_end_with_a_killed_supervisor(start):
     server, url = start("--processes", "2")
     wait_until(lambda: answers(url))
