@@ -227,6 +227,11 @@ the clients of a route share a registry. The Python API is the one of Robyn 0.88
 
 - `receive()` ends as soon as the client has left or `close()` was called, and then the close handler runs. In Robyn 0.88.0
   it never ended, and the close handler ran five seconds later. The close handler waits for no slow client.
+- What a client sent before it left without a closing frame still arrives. `actix-ws` tells that the connection has ended
+  before it gives the frames in its buffer, so the reader goes on past that once. Until revision 24 two messages sent right
+  before the end were lost in 8 of 60 connections, and in every one whose handler was busy.
+- One gap is left: of a client that leaves while more than 32 KiB of its frames wait behind a busy handler, `actix-http`
+  drops what it has not handed over yet (`unexpected payload chunk` in the log). 3.25.1 does so too, by its change log.
 - A connection leaves nothing behind. Robyn 0.88.0 kept every one in its registry unless the server closed it.
 - On an ordinary route, sending puts a message into the client's queue at once, and the queue has no limit; a text of
   `Connection closed` closes nothing.

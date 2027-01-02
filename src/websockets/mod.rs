@@ -294,6 +294,10 @@ async fn read(
     pongs: mpsc::Sender<Bytes>,
     inbox: InboxSender,
 ) -> Option<CloseReason> {
+    // Set once the client has left without a closing frame. The stream tells that before it gives the frames that came
+    // earlier and still lie in its buffer, and one of them may be the last answer of the client.
+    let mut left = None;
+
     while let Some(frame) = frames.next().await {
         let payload = match frame {
             Ok(Message::Text(text)) => WsPayload::Text(text),
@@ -311,6 +315,13 @@ async fn read(
                 InboxSender::Guarded(_) => return Some(CloseCode::Unsupported.into()),
                 InboxSender::Standard(_) => continue,
             },
+            // Only once: the stream takes nothing more from the connection, so what it has ends by itself.
+            Err(ProtocolError::Io(error))
+                if left.is_none() && error.kind() != ErrorKind::InvalidData =>
+            {
+                left = Some(CloseCode::Protocol.into());
+                continue;
+            }
             // A broken frame leaves no place to go on from: the bytes after it have no known boundary.
             Err(error) => return Some(close_code(&error).into()),
         };
@@ -331,7 +342,7 @@ async fn read(
         }
     }
 
-    None
+    left
 }
 
 fn close_code(error: &ProtocolError) -> CloseCode {
